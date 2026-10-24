@@ -1,0 +1,32 @@
+{
+  "note": "Built-in mock demo accounts only. Their plaintext demo credentials are copied into SQLite (data/auditor.db). Registered Workspace accounts are stored separately in SQLite and never receive mock demo apps.",
+  "users": [
+    {
+      "id": "alex",
+      "username": "alex",
+      "password": "demo123",
+      "display_name": "Alex Chen",
+      "role": "Security analyst",
+      "theme": "dark",
+      "story": "Owns calendar and notes tools. Drift often shows up as mailbox/Drive grants."
+    },
+    {
+      "id": "priya",
+      "username": "priya",
+      "password": "shipit",
+      "display_name": "Priya Nair",
+      "role": "Engineering lead",
+      "theme": "dark",
+      "story": "Owns GitHub and chat bots. Drift looks like full repo or admin scopes."
+    },
+    {
+      "id": "jordan",
+      "username": "jordan",
+      "password": "quota",
+      "display_name": "Jordan Hale",
+      "role": "Revenue ops",
+      "theme": "light",
+      "story": "Owns CRM and billing connectors. Drift looks like contacts + mail send."
+    }
+  ]
+}

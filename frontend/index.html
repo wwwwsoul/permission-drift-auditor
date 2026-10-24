@@ -1,0 +1,942 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Permission Drift Auditor</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = {
+        darkMode: "class",
+        theme: {
+          extend: {
+            fontFamily: {
+              sans: ["IBM Plex Sans", "ui-sans-serif", "system-ui"],
+              mono: ["IBM Plex Mono", "ui-monospace", "monospace"],
+            },
+          },
+        },
+      };
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      html.dark body {
+        background:
+          radial-gradient(1200px 600px at 10% -10%, rgba(245, 158, 11, 0.08), transparent 50%),
+          radial-gradient(900px 500px at 100% 0%, rgba(16, 185, 129, 0.08), transparent 45%),
+          #07090d;
+      }
+      html:not(.dark) body {
+        background:
+          radial-gradient(1200px 600px at 10% -10%, rgba(245, 158, 11, 0.12), transparent 50%),
+          radial-gradient(900px 500px at 100% 0%, rgba(16, 185, 129, 0.1), transparent 45%),
+          #f4f1ea;
+      }
+    </style>
+  </head>
+  <body class="min-h-screen font-sans antialiased text-slate-900 dark:text-slate-100">
+    <!-- Login -->
+    <section id="login-view" class="hidden min-h-screen">
+      <div class="mx-auto grid min-h-screen max-w-6xl items-center gap-10 px-6 py-12 lg:grid-cols-2">
+        <div>
+          <p class="text-xs font-medium uppercase tracking-[0.2em] text-amber-600 dark:text-amber-400">
+            Hackathon MVP
+          </p>
+          <h1 class="mt-2 text-4xl font-semibold tracking-tight">Cross-App Permission Drift Auditor</h1>
+          <p class="mt-4 max-w-md text-slate-600 dark:text-slate-400">
+            Sign in to your workspace. Each demo user owns a different set of OAuth apps, so drift
+            stories stay isolated.
+          </p>
+          <p class="mt-6 text-sm text-slate-500">
+            Demo credentials are listed in <code class="font-mono">data/demo_users.json</code>;
+            registered accounts are stored in SQLite <code class="font-mono">data/auditor.db</code>.
+          </p>
+        </div>
+        <div class="rounded-2xl border border-slate-200 bg-white p-6 shadow-xl dark:border-white/10 dark:bg-white/[0.04]">
+          <div class="grid grid-cols-2 gap-2 rounded-lg bg-slate-100 p-1 dark:bg-white/5" role="tablist" aria-label="Account access">
+            <button id="tab-sign-in" type="button" role="tab" aria-selected="true" class="rounded-md bg-white px-3 py-2 text-sm font-medium shadow-sm dark:bg-white/10">Sign in</button>
+            <button id="tab-create-account" type="button" role="tab" aria-selected="false" class="rounded-md px-3 py-2 text-sm font-medium text-slate-500">Register</button>
+          </div>
+          <h2 id="auth-heading" class="mt-4 text-lg font-semibold">Sign in</h2>
+          <form id="login-form" class="mt-4 space-y-3">
+            <label class="block text-sm">
+              <span class="text-slate-500">Username</span>
+              <input
+                id="username"
+                name="username"
+                autocomplete="username"
+                class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-white/15 dark:bg-black/30"
+                required
+              />
+            </label>
+            <label class="block text-sm">
+              <span class="text-slate-500">Password</span>
+              <input
+                id="password"
+                name="password"
+                type="password"
+                autocomplete="current-password"
+                class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-white/15 dark:bg-black/30"
+                required
+              />
+            </label>
+            <p id="login-error" class="hidden text-sm text-rose-600 dark:text-rose-300"></p>
+            <button
+              type="submit"
+              class="w-full rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-black hover:bg-amber-400"
+            >
+              Continue
+            </button>
+          </form>
+          <form id="register-form" class="mt-4 hidden space-y-3">
+            <label class="block text-sm">
+              <span class="text-slate-500">Display name</span>
+              <input id="register-display-name" name="display_name" autocomplete="name" maxlength="80" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-white/15 dark:bg-black/30" required />
+            </label>
+            <label class="block text-sm">
+              <span class="text-slate-500">Username</span>
+              <input id="register-username" name="username" autocomplete="username" minlength="3" maxlength="32" pattern="[A-Za-z0-9_.-]+" title="Use 3–32 letters, numbers, dots, underscores, or hyphens." class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-white/15 dark:bg-black/30" required />
+            </label>
+            <label class="block text-sm">
+              <span class="text-slate-500">Password (at least 8 characters)</span>
+              <input id="register-password" name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-white/15 dark:bg-black/30" required />
+            </label>
+            <label class="block text-sm">
+              <span class="text-slate-500">Role</span>
+              <input id="register-role" name="role" maxlength="80" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-white/15 dark:bg-black/30" placeholder="e.g. Security analyst" required />
+            </label>
+            <p id="register-error" class="hidden text-sm text-rose-600 dark:text-rose-300" role="alert"></p>
+            <button id="register-submit" type="submit" class="w-full rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-black hover:bg-amber-400">
+              Create account &amp; continue
+            </button>
+          </form>
+          <div id="demo-accounts-panel" class="mt-5">
+            <p class="text-xs uppercase tracking-wider text-slate-500">Demo accounts</p>
+            <div id="demo-accounts" class="mt-2 space-y-2"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Dashboard -->
+    <section id="app-view" class="hidden">
+      <header class="border-b border-slate-200 bg-white/80 backdrop-blur dark:border-white/10 dark:bg-black/30">
+        <div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-6 py-4">
+          <div>
+            <p class="text-xs font-medium uppercase tracking-[0.2em] text-amber-600 dark:text-amber-400">
+              Hackathon MVP
+            </p>
+            <h1 class="text-2xl font-semibold tracking-tight">Permission Drift Auditor</h1>
+            <p id="user-line" class="mt-1 text-sm text-slate-500 dark:text-slate-400"></p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              id="btn-theme"
+              class="rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-white/15 dark:hover:bg-white/5"
+              title="Toggle light / dark"
+            >
+              Theme
+            </button>
+            <button
+              id="btn-simulate"
+              class="rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-black hover:bg-amber-400"
+            >
+              Simulate silent drift
+            </button>
+            <button
+              id="btn-baseline"
+              class="rounded-lg border border-emerald-600/40 bg-emerald-500/10 px-4 py-2 text-sm font-medium text-emerald-800 dark:text-emerald-300"
+            >
+              Save new baseline
+            </button>
+            <button
+              id="btn-export"
+              class="rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-white/15"
+            >
+              Export report
+            </button>
+            <button
+              id="btn-reset"
+              class="rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-white/15"
+            >
+              Reset
+            </button>
+            <button
+              id="btn-logout"
+              class="rounded-lg border border-rose-500/40 px-3 py-2 text-sm text-rose-700 dark:text-rose-200"
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main class="mx-auto max-w-6xl px-6 py-8">
+        <p id="toast" class="mb-4 hidden rounded-lg border px-4 py-3 text-sm"></p>
+
+        <section id="mock-stats" class="mb-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <article class="rounded-xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-wider text-slate-500">Connected apps</p>
+            <p id="stat-apps" class="mt-2 text-3xl font-semibold">—</p>
+          </article>
+          <article class="rounded-xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-wider text-slate-500">High-risk alerts</p>
+            <p id="stat-high" class="mt-2 text-3xl font-semibold text-rose-600 dark:text-rose-400">—</p>
+          </article>
+          <article class="rounded-xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-wider text-slate-500">Safe / no drift</p>
+            <p id="stat-safe" class="mt-2 text-3xl font-semibold text-emerald-600 dark:text-emerald-400">—</p>
+          </article>
+          <article class="rounded-xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-wider text-slate-500">Avg risk score</p>
+            <p id="stat-score" class="mt-2 text-3xl font-semibold">—</p>
+          </article>
+        </section>
+
+        <section id="google-workspace-panel" class="mb-8 rounded-2xl border border-slate-200 bg-white p-5 dark:border-white/10 dark:bg-white/[0.04]">
+          <div id="google-onboarding" class="mb-5 hidden rounded-xl border border-sky-500/30 bg-sky-500/10 p-4">
+            <h3 class="font-semibold text-sky-900 dark:text-sky-200">Connect your Google Workspace domain</h3>
+            <p class="mt-1 text-sm text-slate-600 dark:text-slate-300">
+              Your account uses live Workspace audit data and starts with no simulated apps. Connect an authorized Workspace administrator, then sync OAuth audit logs to see your domain’s grants and scope requests.
+            </p>
+            <button id="btn-google-onboarding" type="button" class="mt-3 rounded-lg bg-sky-600 px-3 py-2 text-sm font-medium text-white hover:bg-sky-500">
+              Connect Workspace admin
+            </button>
+          </div>
+          <div class="flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <h2 class="text-lg font-semibold">Google Workspace OAuth audit</h2>
+              <p id="google-status" class="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                Checking integration status…
+              </p>
+              <p id="google-error" class="mt-1 hidden text-sm text-rose-700 dark:text-rose-300" role="alert"></p>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <button id="btn-google-connect" class="rounded-lg bg-sky-600 px-3 py-2 text-sm font-medium text-white hover:bg-sky-500">
+                Connect Workspace admin
+              </button>
+              <button id="btn-google-sync" class="hidden rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-white/15">
+                Sync audit logs
+              </button>
+              <button id="btn-google-baseline" class="hidden rounded-lg border border-emerald-600/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-800 dark:text-emerald-300">
+                Save Google baseline
+              </button>
+              <button id="btn-google-disconnect" class="hidden rounded-lg border border-rose-500/40 px-3 py-2 text-sm text-rose-700 dark:text-rose-200">
+                Disconnect &amp; clear
+              </button>
+            </div>
+          </div>
+          <p class="mt-3 text-xs text-slate-500">
+            Workspace admin audit events, including scope requests, are synced on demand. Google controls log availability and delivery; this is not real-time monitoring.
+          </p>
+          <div id="google-grants" class="mt-4 grid gap-3 lg:grid-cols-2"></div>
+          <div class="mt-5">
+            <h3 class="mb-2 text-sm font-semibold">Recent Google scope requests</h3>
+            <div id="google-requests" class="grid gap-3 lg:grid-cols-2"></div>
+          </div>
+        </section>
+
+        <section id="mock-app-controls" class="mb-6 flex flex-wrap items-center gap-3">
+          <input
+            id="search"
+            type="search"
+            placeholder="Search apps or scopes…"
+            class="w-full max-w-sm rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-white/15 dark:bg-black/30"
+          />
+          <div id="filters" class="flex flex-wrap gap-2">
+            <button data-filter="all" class="filter-btn rounded-full border px-3 py-1 text-xs font-medium">All</button>
+            <button data-filter="drift" class="filter-btn rounded-full border px-3 py-1 text-xs font-medium">Drift</button>
+            <button data-filter="watched" class="filter-btn rounded-full border px-3 py-1 text-xs font-medium">Watched</button>
+            <button data-filter="revoked" class="filter-btn rounded-full border px-3 py-1 text-xs font-medium">Revoked</button>
+          </div>
+        </section>
+
+        <div class="grid gap-8 lg:grid-cols-[1fr_280px]">
+          <div id="mock-dashboard-content">
+            <section class="mb-8">
+              <div class="mb-3 flex items-end justify-between">
+                <h2 class="text-lg font-semibold">Active drift alerts</h2>
+                <span id="alert-count" class="text-sm text-slate-500"></span>
+              </div>
+              <div id="alerts" class="space-y-3"></div>
+            </section>
+            <section>
+              <h2 class="mb-3 text-lg font-semibold">Connected third-party apps</h2>
+              <div id="apps" class="grid gap-4 lg:grid-cols-2"></div>
+            </section>
+          </div>
+          <aside>
+            <h2 class="mb-3 text-lg font-semibold">Activity</h2>
+            <ol id="activity" class="space-y-2 text-sm text-slate-600 dark:text-slate-400"></ol>
+          </aside>
+        </div>
+      </main>
+    </section>
+
+    <script>
+      const API = "";
+      let currentUser = null;
+      let allApps = [];
+      let activeFilter = "all";
+
+      const riskBadge = {
+        Safe: "bg-emerald-500/15 text-emerald-800 border-emerald-500/30 dark:text-emerald-300",
+        Low: "bg-sky-500/15 text-sky-800 border-sky-500/30 dark:text-sky-300",
+        Medium: "bg-amber-500/15 text-amber-800 border-amber-500/30 dark:text-amber-300",
+        High: "bg-rose-500/15 text-rose-800 border-rose-500/40 dark:text-rose-300",
+      };
+      const scopeChip = {
+        High: "bg-rose-500/20 text-rose-800 border-rose-500/40 dark:text-rose-200",
+        Medium: "bg-amber-500/20 text-amber-900 border-amber-500/40 dark:text-amber-200",
+        Low: "bg-slate-500/15 text-slate-800 border-slate-400/40 dark:text-slate-200",
+      };
+
+      function escapeHtml(value) {
+        return String(value).replace(/[&<>"']/g, (char) => ({
+          "&": "&amp;",
+          "<": "&lt;",
+          ">": "&gt;",
+          '"': "&quot;",
+          "'": "&#39;",
+        })[char]);
+      }
+
+      function applyTheme(theme) {
+        document.documentElement.classList.toggle("dark", theme === "dark");
+        const btn = document.getElementById("btn-theme");
+        if (btn) btn.textContent = theme === "dark" ? "Light mode" : "Dark mode";
+        localStorage.setItem("pda-theme", theme);
+      }
+
+      function badgeLabel(report) {
+        if (report.revoked) return "Revoked";
+        if (report.overall_risk === "High") return "High-Risk Warning";
+        if (report.overall_risk === "Medium") return "Medium drift";
+        if (report.overall_risk === "Low") return "Low drift";
+        return "Safe";
+      }
+
+      function showToast(message, kind = "ok") {
+        const el = document.getElementById("toast");
+        el.textContent = message;
+        el.className =
+          "mb-4 rounded-lg border px-4 py-3 text-sm " +
+          (kind === "ok"
+            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200"
+            : "border-rose-500/30 bg-rose-500/10 text-rose-800 dark:text-rose-200");
+      }
+
+      async function api(path, options = {}) {
+        const token = sessionStorage.getItem("pda-token");
+        const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const res = await fetch(`${API}${path}`, {
+          credentials: "include",
+          headers,
+          ...options,
+        });
+        if (res.status === 401) {
+          showLogin();
+          const detail = await res.json().catch(() => ({}));
+          throw new Error(detail.detail || "Sign in required");
+        }
+        if (!res.ok) {
+          const detail = await res.json().catch(() => ({}));
+          throw new Error(detail.detail || `Request failed (${res.status})`);
+        }
+        if (res.status === 204) return null;
+        return res.json();
+      }
+
+      function chip(text, extra = "bg-slate-100 text-slate-700 border-slate-200 dark:bg-white/5 dark:text-slate-300 dark:border-white/10") {
+        return `<span class="inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-xs ${extra}">${escapeHtml(text)}</span>`;
+      }
+
+      function showLogin() {
+        document.getElementById("login-view").classList.remove("hidden");
+        document.getElementById("app-view").classList.add("hidden");
+      }
+
+      function showApp() {
+        document.getElementById("login-view").classList.add("hidden");
+        document.getElementById("app-view").classList.remove("hidden");
+      }
+
+      function setAuthMode(mode) {
+        const registering = mode === "register";
+        document.getElementById("login-form").classList.toggle("hidden", registering);
+        document.getElementById("register-form").classList.toggle("hidden", !registering);
+        document.getElementById("demo-accounts-panel").classList.toggle("hidden", registering);
+        document.getElementById("auth-heading").textContent = registering ? "Create your account" : "Sign in";
+        document.getElementById("tab-sign-in").setAttribute("aria-selected", String(!registering));
+        document.getElementById("tab-create-account").setAttribute("aria-selected", String(registering));
+        document.getElementById("tab-sign-in").className =
+          "rounded-md px-3 py-2 text-sm font-medium " +
+          (!registering ? "bg-white shadow-sm dark:bg-white/10" : "text-slate-500");
+        document.getElementById("tab-create-account").className =
+          "rounded-md px-3 py-2 text-sm font-medium " +
+          (registering ? "bg-white shadow-sm dark:bg-white/10" : "text-slate-500");
+      }
+
+      async function loadDemoAccounts() {
+        const accounts = await api("/api/demo-accounts");
+        const hints = {
+          alex: "demo123",
+          priya: "shipit",
+          jordan: "quota",
+        };
+        document.getElementById("demo-accounts").innerHTML = accounts
+          .map(
+            (a) => `
+            <button type="button" data-user="${a.username}" data-pass="${hints[a.username] || ""}"
+              class="w-full rounded-lg border border-slate-200 px-3 py-2 text-left text-sm hover:bg-slate-50 dark:border-white/10 dark:hover:bg-white/5">
+              <span class="font-medium">${a.display_name}</span>
+              <span class="text-slate-500"> · ${a.username}</span>
+              <p class="text-xs text-slate-500">${a.role} — ${a.story}</p>
+            </button>`
+          )
+          .join("");
+        document.querySelectorAll("#demo-accounts [data-user]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            document.getElementById("username").value = btn.dataset.user;
+            document.getElementById("password").value = btn.dataset.pass;
+          });
+        });
+      }
+
+      function renderAlerts(alerts) {
+        const root = document.getElementById("alerts");
+        document.getElementById("alert-count").textContent = `${alerts.length} active`;
+        if (!alerts.length) {
+          root.innerHTML = `
+            <div class="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-4 py-6 text-sm text-emerald-800 dark:text-emerald-200">
+              No permission drift detected. All apps match their saved baseline.
+            </div>`;
+          return;
+        }
+        root.innerHTML = alerts
+          .map(
+            (a) => `
+            <div class="rounded-xl border ${a.severity === "High" ? "border-rose-500/40 bg-rose-500/10" : "border-amber-500/30 bg-amber-500/10"} p-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <p class="font-medium">${a.app_name}</p>
+                <span class="rounded-full border px-2.5 py-0.5 text-xs font-semibold ${riskBadge[a.severity]}">${a.severity}</span>
+              </div>
+              <p class="mt-2 text-sm">${a.message}</p>
+              <div class="mt-3 flex flex-wrap gap-1.5">
+                ${a.added_scopes.map((s) => chip("+" + s.scope, scopeChip[s.risk] || scopeChip.Low)).join("")}
+              </div>
+              <button data-ack="${a.app_id}" class="mt-3 text-xs font-medium underline">Acknowledge</button>
+            </div>`
+          )
+          .join("");
+        root.querySelectorAll("[data-ack]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            await api(`/api/alerts/${btn.dataset.ack}/ack`, { method: "POST" });
+            showToast("Alert acknowledged.");
+            await load();
+          });
+        });
+      }
+
+      function filteredApps() {
+        const q = document.getElementById("search").value.trim().toLowerCase();
+        return allApps.filter((app) => {
+          if (activeFilter === "drift" && !app.drift_detected) return false;
+          if (activeFilter === "watched" && !app.watched) return false;
+          if (activeFilter === "revoked" && !app.revoked) return false;
+          if (!q) return true;
+          const blob = [app.app_name, app.vendor, ...(app.current_scopes || []), ...(app.added_scopes || []).map((s) => s.scope)]
+            .join(" ")
+            .toLowerCase();
+          return blob.includes(q);
+        });
+      }
+
+      function paintFilters() {
+        document.querySelectorAll(".filter-btn").forEach((btn) => {
+          const on = btn.dataset.filter === activeFilter;
+          btn.className =
+            "filter-btn rounded-full border px-3 py-1 text-xs font-medium " +
+            (on
+              ? "border-amber-500 bg-amber-500 text-black"
+              : "border-slate-300 dark:border-white/15");
+        });
+      }
+
+      function renderApps(apps) {
+        const root = document.getElementById("apps");
+        if (!apps.length) {
+          root.innerHTML = `<p class="text-sm text-slate-500">No apps match this filter.</p>`;
+          return;
+        }
+        root.innerHTML = apps
+          .map((app) => {
+            const tone = app.revoked ? riskBadge.Safe : riskBadge[app.overall_risk] || riskBadge.Safe;
+            const added = app.added_scopes || [];
+            return `
+              <article class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-white/10 dark:bg-white/[0.04]">
+                <div class="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 class="text-lg font-semibold">${app.app_name} ${app.watched ? "★" : ""}</h3>
+                    <p class="text-sm text-slate-500">${app.vendor}</p>
+                    <p class="mt-1 text-xs text-slate-500">${app.description || ""}</p>
+                  </div>
+                  <div class="text-right">
+                    <span class="shrink-0 rounded-full border px-3 py-1 text-xs font-semibold ${tone}">${badgeLabel(app)}</span>
+                    <p class="mt-2 font-mono text-xs text-slate-500">score ${app.risk_score}</p>
+                  </div>
+                </div>
+                <div class="mt-4 grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <p class="mb-1.5 text-xs uppercase tracking-wider text-slate-500">Baseline scopes</p>
+                    <div class="flex flex-wrap gap-1.5">
+                      ${app.baseline_scopes.length ? app.baseline_scopes.map((s) => chip(s)).join("") : `<span class="text-xs text-slate-500">None</span>`}
+                    </div>
+                  </div>
+                  <div>
+                    <p class="mb-1.5 text-xs uppercase tracking-wider text-slate-500">Current scopes</p>
+                    <div class="flex flex-wrap gap-1.5">
+                      ${
+                        app.current_scopes.length
+                          ? app.current_scopes
+                              .map((s) => {
+                                const addedHit = added.find((x) => x.scope === s);
+                                return chip(s, addedHit ? scopeChip[addedHit.risk] : undefined);
+                              })
+                              .join("")
+                          : `<span class="text-xs text-slate-500">${app.revoked ? "Access revoked" : "None"}</span>`
+                      }
+                    </div>
+                  </div>
+                </div>
+                <div class="mt-4">
+                  <p class="mb-1.5 text-xs uppercase tracking-wider text-slate-500">Scopes added since baseline</p>
+                  <div class="flex flex-wrap gap-1.5">
+                    ${
+                      added.length
+                        ? added.map((s) => chip("+" + s.scope + " · " + s.risk, scopeChip[s.risk])).join("")
+                        : `<span class="text-sm text-slate-500">No new scopes</span>`
+                    }
+                  </div>
+                </div>
+                <div class="mt-5 flex flex-wrap justify-end gap-2">
+                  <button data-watch="${app.app_id}" class="rounded-lg border border-slate-300 px-3 py-1.5 text-sm dark:border-white/15">
+                    ${app.watched ? "Unwatch" : "Watch"}
+                  </button>
+                  ${
+                    app.revoked
+                      ? `<button data-reconnect="${app.app_id}" class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-sm">Reconnect</button>`
+                      : `<button data-revoke="${app.app_id}" class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-sm text-rose-800 dark:text-rose-200">Revoke Access</button>`
+                  }
+                </div>
+              </article>`;
+          })
+          .join("");
+
+        root.querySelectorAll("[data-revoke]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            await api(`/api/apps/${btn.dataset.revoke}/revoke`, { method: "POST" });
+            showToast("Access revoked. Grants cleared for this app.");
+            await load();
+          });
+        });
+        root.querySelectorAll("[data-reconnect]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            await api(`/api/apps/${btn.dataset.reconnect}/reconnect`, { method: "POST" });
+            showToast("App reconnected with original scopes.");
+            await load();
+          });
+        });
+        root.querySelectorAll("[data-watch]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            await api(`/api/apps/${btn.dataset.watch}/watch`, { method: "POST" });
+            await load();
+          });
+        });
+      }
+
+      function renderActivity(items) {
+        const root = document.getElementById("activity");
+        if (!items.length) {
+          root.innerHTML = `<li>No activity yet.</li>`;
+          return;
+        }
+        root.innerHTML = items
+          .map(
+            (i) =>
+              `<li class="rounded-lg border border-slate-200 bg-white px-3 py-2 dark:border-white/10 dark:bg-white/5">
+                <p>${i.message}</p>
+                <p class="font-mono text-[10px] text-slate-400">${i.created_at}</p>
+              </li>`
+          )
+          .join("");
+      }
+
+      function renderGoogleWorkspace(status, grants, requests, error = "") {
+        const statusEl = document.getElementById("google-status");
+        const errorEl = document.getElementById("google-error");
+        const isDemo = Boolean(currentUser && currentUser.is_demo);
+        const panel = document.getElementById("google-workspace-panel");
+        const onboarding = document.getElementById("google-onboarding");
+        const onboardingButton = document.getElementById("btn-google-onboarding");
+        const connect = document.getElementById("btn-google-connect");
+        const sync = document.getElementById("btn-google-sync");
+        const baseline = document.getElementById("btn-google-baseline");
+        const disconnect = document.getElementById("btn-google-disconnect");
+        const root = document.getElementById("google-grants");
+        const requestRoot = document.getElementById("google-requests");
+
+        errorEl.textContent = error;
+        errorEl.classList.toggle("hidden", !error);
+        connect.disabled = !status || !status.configured;
+        connect.classList.toggle("opacity-50", !status || !status.configured);
+        connect.textContent = status && status.connected ? "Reconnect Workspace admin" : "Connect Workspace admin";
+        sync.classList.toggle("hidden", !status || !status.connected || !status.configured);
+        baseline.classList.toggle("hidden", !status || !status.connected || !grants.length);
+        disconnect.classList.toggle("hidden", !status || !status.connected);
+        onboarding.classList.toggle("hidden", isDemo || Boolean(status && status.connected));
+        onboardingButton.disabled = !status || !status.configured;
+        onboardingButton.classList.toggle("opacity-50", onboardingButton.disabled);
+        if (!status || !status.configured) {
+          onboardingButton.textContent = "Google OAuth setup required";
+        } else {
+          onboardingButton.textContent = "Connect Workspace admin";
+        }
+        panel.classList.toggle("border-sky-500/50", !isDemo);
+        panel.classList.toggle("bg-sky-50/70", !isDemo);
+        panel.classList.toggle("shadow-lg", !isDemo);
+        panel.classList.toggle("dark:border-sky-400/30", !isDemo);
+        panel.classList.toggle("dark:bg-sky-950/20", !isDemo);
+        panel.classList.toggle("border-slate-200", isDemo);
+        panel.classList.toggle("bg-white", isDemo);
+        panel.classList.toggle("dark:border-white/10", isDemo);
+        panel.classList.toggle("dark:bg-white/[0.04]", isDemo);
+
+        if (!status) {
+          statusEl.textContent = "Could not load Google Workspace integration status.";
+        } else if (!status.configured) {
+          statusEl.textContent = "Google OAuth is not configured on the server. Set the required Google client environment variables; see README.";
+        } else if (status.connected) {
+          const lastSync = status.last_sync_at
+            ? ` Last synced ${status.last_sync_at}.`
+            : " No audit logs have been synced yet.";
+          statusEl.textContent = `Workspace admin ${status.admin_email} connected.${lastSync}`;
+        } else {
+          statusEl.textContent = "Connect a Google Workspace administrator to audit OAuth grant events across the domain.";
+        }
+
+        if (!grants.length) {
+          root.innerHTML = `<p class="text-sm text-slate-500">${status.connected ? "No Google Workspace grant events loaded. Sync audit logs to check the available history." : "Connect the Workspace admin integration to load domain OAuth grants."}</p>`;
+          requestRoot.innerHTML = requests.length
+            ? renderGoogleRequests(requests)
+            : `<p class="text-sm text-slate-500">No Google scope requests recorded.</p>`;
+          return;
+        }
+        root.innerHTML = grants.map((grant) => {
+          const badgeClass = riskBadge[grant.overall_risk] || riskBadge.Safe;
+          const added = grant.added_scopes.length
+            ? grant.added_scopes.map((scope) => chip(`+${scope.scope} · ${scope.risk}`, scopeChip[scope.risk])).join("")
+            : `<span class="text-sm text-slate-500">No permissions added since baseline</span>`;
+          return `
+            <article class="rounded-xl border border-slate-200 p-4 dark:border-white/10">
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h3 class="font-semibold">${escapeHtml(grant.app_name)}</h3>
+                  <p class="text-xs text-slate-500">${escapeHtml(grant.user_email)}</p>
+                </div>
+                <span class="rounded-full border px-2.5 py-0.5 text-xs font-semibold ${badgeClass}">
+                  ${grant.revoked ? "Revoked" : `${escapeHtml(grant.overall_risk)}${grant.drift_detected ? " drift" : ""}`}
+                </span>
+              </div>
+              <p class="mt-2 break-all font-mono text-[10px] text-slate-500">${escapeHtml(grant.client_id)}</p>
+              <p class="mt-3 text-xs uppercase tracking-wider text-slate-500">Baseline</p>
+              <div class="mt-1 flex flex-wrap gap-1.5">${grant.baseline_scopes.length ? grant.baseline_scopes.map((scope) => chip(scope)).join("") : `<span class="text-xs text-slate-500">No baseline recorded</span>`}</div>
+              <p class="mt-3 text-xs uppercase tracking-wider text-slate-500">Current grants</p>
+              <div class="mt-1 flex flex-wrap gap-1.5">${grant.current_scopes.length ? grant.current_scopes.map((scope) => chip(scope)).join("") : `<span class="text-xs text-slate-500">${grant.revoked ? "No active grants" : "None reported"}</span>`}</div>
+              <p class="mt-3 text-xs uppercase tracking-wider text-slate-500">Added since baseline</p>
+              <div class="mt-1 flex flex-wrap gap-1.5">${added}</div>
+              <p class="mt-3 text-[10px] text-slate-400">Last grant event: ${escapeHtml(grant.last_event_at)}</p>
+            </article>`;
+        }).join("");
+        requestRoot.innerHTML = requests.length
+          ? renderGoogleRequests(requests)
+          : `<p class="text-sm text-slate-500">No Google scope requests recorded.</p>`;
+      }
+
+      function renderGoogleRequests(requests) {
+        return requests.map((request) => {
+          const statusClass = request.status === "denied"
+            ? "text-rose-700 dark:text-rose-300"
+            : request.status === "approved"
+              ? "text-emerald-700 dark:text-emerald-300"
+              : "text-amber-700 dark:text-amber-300";
+          const statusLabel = request.status === "partially_approved"
+            ? "Partially approved"
+            : request.status;
+          const added = request.added_scopes.length
+            ? request.added_scopes.map((scope) => chip(`+${scope.scope} · ${scope.risk}`, scopeChip[scope.risk])).join("")
+            : `<span class="text-sm text-slate-500">No scopes outside the saved baseline</span>`;
+          return `
+            <article class="rounded-xl border border-slate-200 p-4 dark:border-white/10">
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h4 class="font-medium">${escapeHtml(request.app_name)}</h4>
+                  <p class="text-xs text-slate-500">${escapeHtml(request.user_email)}</p>
+                </div>
+                <span class="text-xs font-semibold ${statusClass}">${escapeHtml(statusLabel)}</span>
+              </div>
+              <p class="mt-2 text-xs uppercase tracking-wider text-slate-500">Requested scopes</p>
+              <div class="mt-1 flex flex-wrap gap-1.5">${request.requested_scopes.map((scope) => chip(scope.scope, scopeChip[scope.risk])).join("")}</div>
+              <p class="mt-3 text-xs uppercase tracking-wider text-slate-500">Outside baseline</p>
+              <div class="mt-1 flex flex-wrap gap-1.5">${added}</div>
+              <p class="mt-3 text-[10px] text-slate-400">${escapeHtml(request.requested_at)}</p>
+            </article>`;
+        }).join("");
+      }
+
+      async function load() {
+        const [apps, alerts, activity] = await Promise.all([
+          api("/api/apps"),
+          api("/api/alerts"),
+          api("/api/activity"),
+        ]);
+        allApps = apps;
+        const live = apps.filter((a) => !a.revoked);
+        document.getElementById("stat-apps").textContent = String(live.length);
+        document.getElementById("stat-high").textContent = String(
+          alerts.filter((a) => a.severity === "High").length
+        );
+        document.getElementById("stat-safe").textContent = String(
+          live.filter((a) => a.overall_risk === "Safe").length
+        );
+        const avg = live.length
+          ? Math.round(live.reduce((s, a) => s + a.risk_score, 0) / live.length)
+          : 0;
+        document.getElementById("stat-score").textContent = String(avg);
+        renderAlerts(alerts);
+        paintFilters();
+        renderApps(filteredApps());
+        renderActivity(activity);
+        try {
+          const [googleStatus, googleGrants, googleRequests] = await Promise.all([
+            api("/api/google-workspace/status"),
+            api("/api/google-workspace/grants"),
+            api("/api/google-workspace/requests"),
+          ]);
+          renderGoogleWorkspace(googleStatus, googleGrants, googleRequests);
+        } catch (error) {
+          renderGoogleWorkspace(null, [], [], error.message || "Google Workspace status could not be loaded.");
+        }
+      }
+
+      async function enterDashboard(user) {
+        currentUser = user;
+        const isDemo = Boolean(user.is_demo);
+        document.getElementById("btn-simulate").classList.toggle("hidden", !isDemo);
+        document.getElementById("btn-baseline").classList.toggle("hidden", !isDemo);
+        document.getElementById("btn-reset").classList.toggle("hidden", !isDemo);
+        document.getElementById("mock-stats").classList.toggle("hidden", !isDemo);
+        document.getElementById("mock-app-controls").classList.toggle("hidden", !isDemo);
+        document.getElementById("mock-dashboard-content").classList.toggle("hidden", !isDemo);
+        applyTheme(user.theme || localStorage.getItem("pda-theme") || "dark");
+        document.getElementById("user-line").textContent = `${user.display_name} · ${user.role} · @${user.username}`;
+        showApp();
+        await load();
+      }
+
+      document.getElementById("login-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const err = document.getElementById("login-error");
+        err.classList.add("hidden");
+        try {
+          const user = await api("/api/login", {
+            method: "POST",
+            body: JSON.stringify({
+              username: document.getElementById("username").value,
+              password: document.getElementById("password").value,
+            }),
+          });
+          if (user.session_token) sessionStorage.setItem("pda-token", user.session_token);
+          await enterDashboard(user);
+        } catch (ex) {
+          err.textContent = ex.message;
+          err.classList.remove("hidden");
+        }
+      });
+
+      document.getElementById("tab-sign-in").addEventListener("click", () => setAuthMode("login"));
+      document.getElementById("tab-create-account").addEventListener("click", () => setAuthMode("register"));
+      document.getElementById("register-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const err = document.getElementById("register-error");
+        const submit = document.getElementById("register-submit");
+        err.classList.add("hidden");
+        submit.disabled = true;
+        submit.textContent = "Creating account…";
+        try {
+          const user = await api("/api/users", {
+            method: "POST",
+            body: JSON.stringify({
+              username: document.getElementById("register-username").value,
+              password: document.getElementById("register-password").value,
+              display_name: document.getElementById("register-display-name").value,
+              role: document.getElementById("register-role").value,
+            }),
+          });
+          if (user.session_token) sessionStorage.setItem("pda-token", user.session_token);
+          await enterDashboard(user);
+        } catch (error) {
+          err.textContent = error.message || "Could not create the account.";
+          err.classList.remove("hidden");
+        } finally {
+          submit.disabled = false;
+          submit.textContent = "Create account & continue";
+        }
+      });
+
+      document.getElementById("btn-theme").addEventListener("click", async () => {
+        const next = document.documentElement.classList.contains("dark") ? "light" : "dark";
+        applyTheme(next);
+        if (currentUser) {
+          currentUser = await api("/api/me/theme", {
+            method: "POST",
+            body: JSON.stringify({ theme: next }),
+          });
+        }
+      });
+
+      document.getElementById("btn-simulate").addEventListener("click", async () => {
+        await api("/api/simulate-drift/all", { method: "POST" });
+        showToast("Silent drift simulated on this user's apps.");
+        await load();
+      });
+      document.getElementById("btn-baseline").addEventListener("click", async () => {
+        await api("/api/baseline", { method: "POST" });
+        showToast("Current grants saved as the new baseline.");
+        await load();
+      });
+      document.getElementById("btn-reset").addEventListener("click", async () => {
+        await api("/api/reset", { method: "POST" });
+        showToast("This user's apps were reset.");
+        await load();
+      });
+      document.getElementById("btn-logout").addEventListener("click", async () => {
+        await api("/api/logout", { method: "POST" });
+        sessionStorage.removeItem("pda-token");
+        currentUser = null;
+        showLogin();
+      });
+      document.getElementById("btn-export").addEventListener("click", async () => {
+        const report = await api("/api/report");
+        const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `drift-report-${report.user.username}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast("JSON report downloaded.");
+      });
+      document.getElementById("btn-google-connect").addEventListener("click", () => {
+        window.location.assign("/api/google-workspace/connect");
+      });
+      document.getElementById("btn-google-onboarding").addEventListener("click", () => {
+        window.location.assign("/api/google-workspace/connect");
+      });
+      document.getElementById("btn-google-sync").addEventListener("click", async () => {
+        const button = document.getElementById("btn-google-sync");
+        const status = document.getElementById("google-status");
+        const previousStatus = status.textContent;
+        button.disabled = true;
+        button.textContent = "Syncing…";
+        status.textContent = "Syncing Google Workspace audit events…";
+        try {
+          const result = await api("/api/google-workspace/sync", { method: "POST" });
+          showToast(`Google audit sync complete: ${result.processed} events processed, ${result.skipped} skipped.`);
+          await load();
+        } catch (error) {
+          status.textContent = previousStatus;
+          document.getElementById("google-error").textContent = error.message || "Google audit sync failed.";
+          document.getElementById("google-error").classList.remove("hidden");
+        } finally {
+          button.disabled = false;
+          button.textContent = "Sync audit logs";
+        }
+      });
+      document.getElementById("btn-google-baseline").addEventListener("click", async () => {
+        if (!window.confirm("Save the current Google Workspace grants as the new baseline?")) return;
+        try {
+          const result = await api("/api/google-workspace/baseline", { method: "POST" });
+          showToast(`Google permission baseline saved for ${result.saved} active grants.`);
+          await load();
+        } catch (error) {
+          showToast(error.message || "Could not save Google baseline.", "error");
+        }
+      });
+      document.getElementById("btn-google-disconnect").addEventListener("click", async () => {
+        if (!window.confirm("Disconnect Google Workspace and permanently clear its stored audit history?")) return;
+        try {
+          await api("/api/google-workspace/connection", { method: "DELETE" });
+          showToast("Google Workspace disconnected and audit data cleared.");
+          await load();
+        } catch (error) {
+          showToast(error.message || "Could not disconnect Google Workspace.", "error");
+        }
+      });
+      document.getElementById("search").addEventListener("input", () => renderApps(filteredApps()));
+      document.getElementById("filters").addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-filter]");
+        if (!btn) return;
+        activeFilter = btn.dataset.filter;
+        paintFilters();
+        renderApps(filteredApps());
+      });
+
+      const savedTheme = localStorage.getItem("pda-theme");
+      if (savedTheme) applyTheme(savedTheme);
+
+      (async () => {
+        try {
+          await loadDemoAccounts();
+        } catch (_) {
+          /* login page still works */
+        }
+        try {
+          const me = await api("/api/me");
+          await enterDashboard(me);
+        } catch (_) {
+          showLogin();
+        }
+        const params = new URLSearchParams(window.location.search);
+        if (params.has("google_connected")) showToast("Google Workspace admin connected.");
+        const googleErrors = {
+          missing_state: "Google returned without a valid authorization state. Please retry.",
+          invalid_state: "The Google authorization expired or was already used. Please retry.",
+          authorization_denied: "Google authorization was cancelled or denied.",
+          oauth_not_configured: "Google OAuth is not configured correctly on the server.",
+          missing_refresh_token: "Google did not provide offline access. Retry the connection.",
+          token_exchange_failed: "Google could not complete the OAuth token exchange.",
+          identity_check_failed: "Could not verify the Google account identity.",
+          identity_not_verified: "Google did not verify the administrator email.",
+          different_admin_connected: "Disconnect the current administrator and clear its audit data before switching accounts.",
+        };
+        if (params.has("google_error")) {
+          const message = googleErrors[params.get("google_error")] || "Google connection failed. Please retry.";
+          showToast(message, "error");
+          const googleError = document.getElementById("google-error");
+          googleError.textContent = message;
+          googleError.classList.remove("hidden");
+        }
+        if (params.has("google_connected") || params.has("google_error")) {
+          window.history.replaceState({}, "", window.location.pathname);
+        }
+      })();
+    </script>
+  </body>
+</html>

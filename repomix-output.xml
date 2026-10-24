@@ -1,0 +1,2729 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+backend/
+  .env.example
+  main.py
+  requirements.txt
+data/
+  demo_users.json
+frontend/
+  index.html
+.gitignore
+README.md
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="backend/.env.example">
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+GOOGLE_REDIRECT_URI=http://127.0.0.1:8000/api/google-workspace/callback
+</file>
+
+<file path="backend/main.py">
+"""
+Cross-App Permission Drift Auditor — FastAPI backend (hackathon MVP).
+
+Per-user sessions, SQLite persistence, and a plaintext demo_users.json cheat sheet.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import sqlite3
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Annotated, Literal
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request as UrlRequest, urlopen
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT / "data"
+USERS_FILE = DATA_DIR / "demo_users.json"
+DB_PATH = DATA_DIR / "auditor.db"
+FRONTEND_DIR = ROOT / "frontend"
+SESSION_COOKIE = "pda_session"
+GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
+GOOGLE_REPORTS_URL = (
+    "https://admin.googleapis.com/admin/reports/v1/activity/users/all/applications/token"
+)
+GOOGLE_REPORTS_SCOPE = "https://www.googleapis.com/auth/admin.reports.audit.readonly"
+GOOGLE_OAUTH_STATE_TTL_SECONDS = 600
+GOOGLE_LOG_LOOKBACK_DAYS = 180
+
+# ---------------------------------------------------------------------------
+# Risk catalog
+# ---------------------------------------------------------------------------
+
+RiskLevel = Literal["Low", "Medium", "High"]
+
+SCOPE_RISK: dict[str, RiskLevel] = {
+    "openid": "Low",
+    "email": "Low",
+    "profile": "Low",
+    "calendar.readonly": "Low",
+    "calendar.events.readonly": "Low",
+    "user.read": "Low",
+    "channels:history": "Low",
+    "files:read": "Low",
+    "repo:status": "Low",
+    "read:user": "Low",
+    "calendar.events": "Medium",
+    "drive.file": "Medium",
+    "chat:write": "Medium",
+    "users:read": "Medium",
+    "files:write": "Medium",
+    "mail.read": "Medium",
+    "contacts.readonly": "Medium",
+    "tasks": "Medium",
+    "gmail.readonly": "High",
+    "gmail.send": "High",
+    "gmail.modify": "High",
+    "drive": "High",
+    "drive.readonly": "High",
+    "admin.directory.user.readonly": "High",
+    "mail.send": "High",
+    "mail.readwrite": "High",
+    "offline_access": "High",
+    "repo": "High",
+    "admin": "High",
+    "users:read.email": "High",
+}
+
+DRIFT_RISK_RANK = {"Low": 1, "Medium": 2, "High": 3}
+DEFAULT_DRIFT: dict[str, list[str]] = {
+    "cal-sync": ["gmail.readonly", "drive.file"],
+    "slack-bridge": ["users:read.email", "files:write"],
+    "code-review": ["repo", "admin"],
+    "focus-notes": ["drive", "gmail.send"],
+    "mail-sort": ["gmail.modify", "gmail.send"],
+    "deploy-bot": ["repo", "admin"],
+    "crm-connect": ["mail.send", "users:read.email"],
+    "zoom-notes": ["drive", "offline_access"],
+    "invoice-grab": ["drive", "mail.readwrite"],
+}
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def classify_scope(scope: str) -> RiskLevel:
+    normalized = scope.rsplit("/", 1)[-1]
+    if normalized == "userinfo.email":
+        normalized = "email"
+    elif normalized == "userinfo.profile":
+        normalized = "profile"
+    elif normalized == "admin.reports.audit.readonly":
+        normalized = "admin.directory.user.readonly"
+    return SCOPE_RISK.get(normalized, "Medium")
+
+
+def load_user_file() -> list[dict]:
+    payload = json.loads(USERS_FILE.read_text(encoding="utf-8"))
+    return payload["users"]
+
+
+# ---------------------------------------------------------------------------
+# Domain models
+# ---------------------------------------------------------------------------
+
+
+class ConnectedApp(BaseModel):
+    id: str
+    name: str
+    vendor: str
+    description: str
+    connected_at: str
+    baseline_scopes: list[str]
+    current_scopes: list[str]
+    revoked: bool = False
+    watched: bool = False
+
+
+class ScopeDiff(BaseModel):
+    scope: str
+    risk: RiskLevel
+
+
+class DriftReport(BaseModel):
+    app_id: str
+    app_name: str
+    vendor: str
+    description: str
+    revoked: bool
+    watched: bool
+    baseline_scopes: list[str]
+    current_scopes: list[str]
+    added_scopes: list[ScopeDiff]
+    removed_scopes: list[str]
+    drift_detected: bool
+    overall_risk: Literal["Safe", "Low", "Medium", "High"]
+    alert_message: str | None = None
+    risk_score: int
+
+
+class Alert(BaseModel):
+    id: str
+    app_id: str
+    app_name: str
+    severity: RiskLevel
+    added_scopes: list[ScopeDiff]
+    message: str
+    triggered_at: str
+    acknowledged: bool = False
+
+
+class UserPublic(BaseModel):
+    id: str
+    username: str
+    display_name: str
+    role: str
+    theme: Literal["light", "dark"]
+    story: str
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class LoginResponse(UserPublic):
+    session_token: str
+
+
+class ThemeRequest(BaseModel):
+    theme: Literal["light", "dark"]
+
+
+class SimulateRequest(BaseModel):
+    app_id: str | None = Field(default=None)
+    extra_scopes: list[str] | None = Field(default=None)
+
+
+class ActivityItem(BaseModel):
+    id: int
+    message: str
+    created_at: str
+
+
+class GoogleGrantReport(BaseModel):
+    user_email: str
+    client_id: str
+    app_name: str
+    baseline_scopes: list[str]
+    current_scopes: list[str]
+    added_scopes: list[ScopeDiff]
+    removed_scopes: list[str]
+    drift_detected: bool
+    overall_risk: Literal["Safe", "Low", "Medium", "High"]
+    last_event_at: str
+    revoked: bool
+
+
+class GoogleScopeRequest(BaseModel):
+    user_email: str
+    client_id: str
+    app_name: str
+    requested_scopes: list[ScopeDiff]
+    added_scopes: list[ScopeDiff]
+    status: Literal["requested", "approved", "denied"]
+    requested_at: str
+
+
+class GoogleWorkspaceStatus(BaseModel):
+    configured: bool
+    connected: bool
+    admin_email: str | None = None
+    connected_at: str | None = None
+    last_sync_at: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# SQLite
+# ---------------------------------------------------------------------------
+
+
+def db() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            username TEXT UNIQUE NOT NULL,
+            password TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            theme TEXT NOT NULL DEFAULT 'dark',
+            story TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+            token TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS apps (
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            app_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            vendor TEXT NOT NULL,
+            description TEXT NOT NULL,
+            connected_at TEXT NOT NULL,
+            baseline_scopes TEXT NOT NULL,
+            current_scopes TEXT NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            watched INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, app_id)
+        );
+        CREATE TABLE IF NOT EXISTS alert_acks (
+            user_id TEXT NOT NULL,
+            app_id TEXT NOT NULL,
+            acknowledged INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, app_id)
+        );
+        CREATE TABLE IF NOT EXISTS activity (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            message TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS google_admin_connections (
+            user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            admin_email TEXT NOT NULL,
+            refresh_token TEXT NOT NULL,
+            connected_at TEXT NOT NULL,
+            last_sync_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS google_oauth_states (
+            state TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS google_grants (
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            user_email TEXT NOT NULL,
+            client_id TEXT NOT NULL,
+            app_name TEXT NOT NULL,
+            baseline_scopes TEXT NOT NULL,
+            current_scopes TEXT NOT NULL,
+            last_event_at TEXT NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, user_email, client_id)
+        );
+        CREATE TABLE IF NOT EXISTS google_scope_requests (
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            event_key TEXT NOT NULL,
+            user_email TEXT NOT NULL,
+            client_id TEXT NOT NULL,
+            app_name TEXT NOT NULL,
+            requested_scopes TEXT NOT NULL,
+            outside_baseline TEXT NOT NULL,
+            requested_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'requested',
+            PRIMARY KEY (user_id, event_key)
+        );
+        """
+    )
+    conn.commit()
+
+
+def seed_catalog() -> dict[str, list[ConnectedApp]]:
+    now = utc_now()
+    return {
+        "alex": [
+            ConnectedApp(
+                id="cal-sync",
+                name="CalSync Pro",
+                vendor="Nova Labs",
+                description="Reads calendars to find meeting times. Should never need mailbox or Drive.",
+                connected_at=now,
+                baseline_scopes=["openid", "email", "calendar.readonly"],
+                current_scopes=["openid", "email", "calendar.readonly"],
+            ),
+            ConnectedApp(
+                id="focus-notes",
+                name="FocusNotes",
+                vendor="Quietloop",
+                description="Saves meeting notes to a user-picked Drive file.",
+                connected_at=now,
+                baseline_scopes=["openid", "email", "drive.file"],
+                current_scopes=["openid", "email", "drive.file"],
+            ),
+            ConnectedApp(
+                id="mail-sort",
+                name="MailSort Lite",
+                vendor="Inboxly",
+                description="Labels inbound mail. Started with read-only mailbox access.",
+                connected_at=now,
+                baseline_scopes=["openid", "email", "mail.read"],
+                current_scopes=["openid", "email", "mail.read"],
+            ),
+        ],
+        "priya": [
+            ConnectedApp(
+                id="code-review",
+                name="PR Lens",
+                vendor="ForgeByte",
+                description="Comments on pull requests using read-only repository status.",
+                connected_at=now,
+                baseline_scopes=["openid", "read:user", "repo:status"],
+                current_scopes=["openid", "read:user", "repo:status"],
+            ),
+            ConnectedApp(
+                id="slack-bridge",
+                name="TeamPulse Bridge",
+                vendor="Pulseware",
+                description="Posts standup summaries into a Slack-compatible workspace.",
+                connected_at=now,
+                baseline_scopes=["openid", "profile", "chat:write", "channels:history"],
+                current_scopes=["openid", "profile", "chat:write", "channels:history"],
+            ),
+            ConnectedApp(
+                id="deploy-bot",
+                name="DeployBot",
+                vendor="Shipyard",
+                description="Reads CI status. A full repo grant would be a serious expansion.",
+                connected_at=now,
+                baseline_scopes=["openid", "repo:status"],
+                current_scopes=["openid", "repo:status"],
+            ),
+        ],
+        "jordan": [
+            ConnectedApp(
+                id="crm-connect",
+                name="CRM Connect",
+                vendor="QuotaCloud",
+                description="Syncs contacts into the CRM. Mail-send would be unexpected.",
+                connected_at=now,
+                baseline_scopes=["openid", "profile", "contacts.readonly"],
+                current_scopes=["openid", "profile", "contacts.readonly"],
+            ),
+            ConnectedApp(
+                id="zoom-notes",
+                name="ZoomNotes",
+                vendor="Meetly",
+                description="Stores call recaps in a single Drive file.",
+                connected_at=now,
+                baseline_scopes=["openid", "email", "drive.file"],
+                current_scopes=["openid", "email", "drive.file"],
+            ),
+            ConnectedApp(
+                id="invoice-grab",
+                name="InvoiceGrab",
+                vendor="Ledgerbee",
+                description="Attaches invoices the user picks. Full Drive is out of policy.",
+                connected_at=now,
+                baseline_scopes=["openid", "email", "drive.file"],
+                current_scopes=["openid", "email", "drive.file"],
+            ),
+        ],
+    }
+
+
+def upsert_app(conn: sqlite3.Connection, user_id: str, app: ConnectedApp) -> None:
+    conn.execute(
+        """
+        INSERT INTO apps (
+            user_id, app_id, name, vendor, description, connected_at,
+            baseline_scopes, current_scopes, revoked, watched
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, app_id) DO UPDATE SET
+            name=excluded.name,
+            vendor=excluded.vendor,
+            description=excluded.description
+        """,
+        (
+            user_id,
+            app.id,
+            app.name,
+            app.vendor,
+            app.description,
+            app.connected_at,
+            json.dumps(app.baseline_scopes),
+            json.dumps(app.current_scopes),
+            int(app.revoked),
+            int(app.watched),
+        ),
+    )
+
+
+def seed_database() -> None:
+    """Sync demo_users.json into SQLite and create per-user apps if missing."""
+    users = load_user_file()
+    catalog = seed_catalog()
+    with db() as conn:
+        init_schema(conn)
+        for user in users:
+            conn.execute(
+                """
+                INSERT INTO users (id, username, password, display_name, role, theme, story)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    username=excluded.username,
+                    password=excluded.password,
+                    display_name=excluded.display_name,
+                    role=excluded.role,
+                    story=excluded.story
+                """,
+                (
+                    user["id"],
+                    user["username"],
+                    user["password"],
+                    user["display_name"],
+                    user["role"],
+                    user.get("theme", "dark"),
+                    user.get("story", ""),
+                ),
+            )
+            existing = conn.execute(
+                "SELECT COUNT(*) AS n FROM apps WHERE user_id = ?",
+                (user["id"],),
+            ).fetchone()["n"]
+            if existing == 0:
+                for app in catalog.get(user["id"], []):
+                    upsert_app(conn, user["id"], app)
+        conn.commit()
+
+
+def row_to_app(row: sqlite3.Row) -> ConnectedApp:
+    return ConnectedApp(
+        id=row["app_id"],
+        name=row["name"],
+        vendor=row["vendor"],
+        description=row["description"],
+        connected_at=row["connected_at"],
+        baseline_scopes=json.loads(row["baseline_scopes"]),
+        current_scopes=json.loads(row["current_scopes"]),
+        revoked=bool(row["revoked"]),
+        watched=bool(row["watched"]),
+    )
+
+
+def fetch_apps(conn: sqlite3.Connection, user_id: str) -> list[ConnectedApp]:
+    rows = conn.execute(
+        "SELECT * FROM apps WHERE user_id = ? ORDER BY name",
+        (user_id,),
+    ).fetchall()
+    return [row_to_app(r) for r in rows]
+
+
+def fetch_app(conn: sqlite3.Connection, user_id: str, app_id: str) -> ConnectedApp | None:
+    row = conn.execute(
+        "SELECT * FROM apps WHERE user_id = ? AND app_id = ?",
+        (user_id, app_id),
+    ).fetchone()
+    return row_to_app(row) if row else None
+
+
+def save_app(conn: sqlite3.Connection, user_id: str, app: ConnectedApp) -> None:
+    conn.execute(
+        """
+        UPDATE apps SET baseline_scopes=?, current_scopes=?, revoked=?, watched=?
+        WHERE user_id=? AND app_id=?
+        """,
+        (
+            json.dumps(app.baseline_scopes),
+            json.dumps(app.current_scopes),
+            int(app.revoked),
+            int(app.watched),
+            user_id,
+            app.id,
+        ),
+    )
+
+
+def log_activity(conn: sqlite3.Connection, user_id: str, message: str) -> None:
+    conn.execute(
+        "INSERT INTO activity (user_id, message, created_at) VALUES (?, ?, ?)",
+        (user_id, message, utc_now()),
+    )
+
+
+def user_from_row(row: sqlite3.Row) -> UserPublic:
+    return UserPublic(
+        id=row["id"],
+        username=row["username"],
+        display_name=row["display_name"],
+        role=row["role"],
+        theme=row["theme"],
+        story=row["story"],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Diff engine
+# ---------------------------------------------------------------------------
+
+
+def risk_score(report_like: dict) -> int:
+    added = report_like.get("added_scopes", [])
+    score = 0
+    for item in added:
+        risk = item.risk if hasattr(item, "risk") else item["risk"]
+        score += {"Low": 10, "Medium": 25, "High": 45}[risk]
+    if report_like.get("revoked"):
+        return 0
+    return min(100, score)
+
+
+def diff_app(app: ConnectedApp) -> DriftReport:
+    baseline = set(app.baseline_scopes)
+    current = set(app.current_scopes)
+    added = sorted(current - baseline)
+    removed = sorted(baseline - current)
+    added_diffs = [ScopeDiff(scope=s, risk=classify_scope(s)) for s in added]
+    high_added = [d for d in added_diffs if d.risk == "High"]
+    medium_added = [d for d in added_diffs if d.risk == "Medium"]
+
+    if app.revoked:
+        overall: Literal["Safe", "Low", "Medium", "High"] = "Safe"
+        message = None
+        drift = False
+    elif high_added:
+        overall = "High"
+        drift = True
+        names = ", ".join(d.scope for d in high_added)
+        message = (
+            f"{app.name} silently gained high-risk scope(s): {names}. "
+            "This looks like permission drift — review and revoke if unexpected."
+        )
+    elif medium_added:
+        overall = "Medium"
+        drift = True
+        names = ", ".join(d.scope for d in medium_added)
+        message = f"{app.name} added medium-risk scope(s): {names}."
+    elif added:
+        overall = "Low"
+        drift = True
+        names = ", ".join(d.scope for d in added_diffs)
+        message = f"{app.name} added low-risk scope(s): {names}."
+    else:
+        overall = "Safe"
+        drift = False
+        message = None
+
+    report = DriftReport(
+        app_id=app.id,
+        app_name=app.name,
+        vendor=app.vendor,
+        description=app.description,
+        revoked=app.revoked,
+        watched=app.watched,
+        baseline_scopes=sorted(baseline),
+        current_scopes=sorted(current),
+        added_scopes=added_diffs,
+        removed_scopes=removed,
+        drift_detected=drift,
+        overall_risk=overall,
+        alert_message=message,
+        risk_score=0,
+    )
+    report.risk_score = risk_score(report.model_dump())
+    return report
+
+
+def alerts_for(conn: sqlite3.Connection, user_id: str, apps: list[ConnectedApp]) -> list[Alert]:
+    acks = {
+        row["app_id"]: bool(row["acknowledged"])
+        for row in conn.execute(
+            "SELECT app_id, acknowledged FROM alert_acks WHERE user_id = ?",
+            (user_id,),
+        ).fetchall()
+    }
+    out: list[Alert] = []
+    for app in apps:
+        report = diff_app(app)
+        if not report.drift_detected or not report.added_scopes:
+            continue
+        severity = report.overall_risk if report.overall_risk != "Safe" else "Low"
+        out.append(
+            Alert(
+                id=f"alert-{user_id}-{app.id}",
+                app_id=app.id,
+                app_name=app.name,
+                severity=severity,  # type: ignore[arg-type]
+                added_scopes=report.added_scopes,
+                message=report.alert_message or f"Drift detected on {app.name}",
+                triggered_at=utc_now(),
+                acknowledged=acks.get(app.id, False),
+            )
+        )
+    return sorted(out, key=lambda a: DRIFT_RISK_RANK[a.severity], reverse=True)
+
+
+def simulate_on(app: ConnectedApp, extra_scopes: list[str] | None) -> ConnectedApp:
+    if app.revoked:
+        raise ValueError(f"{app.id} is revoked; reconnect before simulating drift")
+    additions = extra_scopes or DEFAULT_DRIFT.get(app.id, ["gmail.readonly"])
+    app.current_scopes = list(dict.fromkeys([*app.current_scopes, *additions]))
+    return app
+
+
+# ---------------------------------------------------------------------------
+# Auth
+# ---------------------------------------------------------------------------
+
+
+def get_session_user(request: Request) -> UserPublic:
+    token = request.cookies.get(SESSION_COOKIE)
+    if not token:
+        auth = request.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            token = auth.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Sign in required")
+    with db() as conn:
+        row = conn.execute(
+            """
+            SELECT u.* FROM sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token = ?
+            """,
+            (token,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=401, detail="Session expired. Sign in again.")
+    return user_from_row(row)
+
+
+CurrentUser = Annotated[UserPublic, Depends(get_session_user)]
+
+
+def google_oauth_configured() -> bool:
+    return all(
+        os.environ.get(name)
+        for name in ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REDIRECT_URI")
+    )
+
+
+def google_http_json(
+    url: str, *, form: dict[str, str] | None = None, access_token: str | None = None
+) -> dict:
+    headers = {"Accept": "application/json"}
+    data = None
+    if form is not None:
+        data = urlencode(form).encode("utf-8")
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    if access_token:
+        headers["Authorization"] = f"Bearer {access_token}"
+    request = UrlRequest(url, data=data, headers=headers)
+    try:
+        with urlopen(request, timeout=20) as response:
+            response_body = response.read()
+    except HTTPError as exc:
+        try:
+            error = json.loads(exc.read().decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            error = {}
+        if not isinstance(error, dict):
+            error = {}
+        error_body = error.get("error")
+        error_detail = (
+            error_body.get("message")
+            if isinstance(error_body, dict)
+            else error_body if isinstance(error_body, str) else None
+        )
+        detail = error.get("error_description") or error_detail
+        raise HTTPException(
+            status_code=502,
+            detail=detail or "Google rejected the Workspace audit request",
+        ) from exc
+    except (URLError, TimeoutError) as exc:
+        raise HTTPException(
+            status_code=502, detail="Could not reach Google Workspace services"
+        ) from exc
+    try:
+        payload = json.loads(response_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=502, detail="Google returned an invalid JSON response"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=502, detail="Google returned an invalid response")
+    return payload
+
+
+def google_refresh_access_token(user_id: str) -> str:
+    if not google_oauth_configured():
+        raise HTTPException(
+            status_code=503, detail="Google OAuth is not configured on the server"
+        )
+    with db() as conn:
+        row = conn.execute(
+            "SELECT refresh_token FROM google_admin_connections WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=409, detail="Connect a Google Workspace admin first")
+    payload = google_http_json(
+        GOOGLE_TOKEN_URL,
+        form={
+            "client_id": os.environ["GOOGLE_CLIENT_ID"],
+            "client_secret": os.environ["GOOGLE_CLIENT_SECRET"],
+            "refresh_token": row["refresh_token"],
+            "grant_type": "refresh_token",
+        },
+    )
+    token = payload.get("access_token")
+    if not isinstance(token, str) or not token:
+        raise HTTPException(status_code=502, detail="Google did not return an access token")
+    return token
+
+
+def google_event_parameters(event: dict) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for parameter in event.get("parameters", []):
+        name = parameter.get("name")
+        if not isinstance(name, str):
+            continue
+        value = parameter.get("value", {})
+        if isinstance(value, dict):
+            result[name.lower()] = (
+                value.get("stringValue")
+                or value.get("intValue")
+                or value.get("boolValue")
+                or value.get("multiValue")
+                or value.get("multiValueStr")
+            )
+        else:
+            result[name.lower()] = value
+    return result
+
+
+def google_event_scopes(parameters: dict[str, object]) -> list[str]:
+    raw: list[str] = []
+    for key in ("scope", "scopes"):
+        value = parameters.get(key)
+        if isinstance(value, str):
+            raw.extend(value.replace(",", " ").split())
+        elif isinstance(value, list):
+            raw.extend(str(scope) for scope in value if scope)
+    return sorted(set(raw))
+
+
+def google_token_audit_events(access_token: str, start_time: str) -> list[dict]:
+    events: list[dict] = []
+    for event_name in ("request", "authorize", "deny", "revoke"):
+        page_token: str | None = None
+        while True:
+            query = {
+                "eventName": event_name,
+                "maxResults": "1000",
+                "startTime": start_time,
+            }
+            if page_token:
+                query["pageToken"] = page_token
+            payload = google_http_json(
+                f"{GOOGLE_REPORTS_URL}?{urlencode(query)}", access_token=access_token
+            )
+            for activity in payload.get("items", []):
+                activity_id = activity.get("id", {})
+                timestamp = activity_id.get("time")
+                actor = activity.get("actor", {})
+                for event in activity.get("events", []):
+                    if event.get("name") == event_name and isinstance(timestamp, str):
+                        events.append(
+                            {
+                                "timestamp": timestamp,
+                                "actor_email": actor.get("email", ""),
+                                "user_key": activity_id.get("userKey", ""),
+                                "event_id": str(
+                                    f"{event_name}:{activity_id.get('uniqueQualifier')}"
+                                    if activity_id.get("uniqueQualifier")
+                                    else f"{event_name}:{timestamp}"
+                                ),
+                                "name": event_name,
+                                "parameters": google_event_parameters(event),
+                            }
+                        )
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+    return sorted(events, key=lambda event: event["timestamp"])
+
+
+def google_grant_reports(conn: sqlite3.Connection, user_id: str) -> list[GoogleGrantReport]:
+    rows = conn.execute(
+        """
+        SELECT * FROM google_grants
+        WHERE user_id = ?
+        ORDER BY user_email, app_name
+        """,
+        (user_id,),
+    ).fetchall()
+    reports: list[GoogleGrantReport] = []
+    for row in rows:
+        baseline = json.loads(row["baseline_scopes"])
+        current = json.loads(row["current_scopes"])
+        added = sorted(set(current) - set(baseline))
+        removed = sorted(set(baseline) - set(current))
+        revoked = bool(row["revoked"])
+        diffs = [ScopeDiff(scope=scope, risk=classify_scope(scope)) for scope in added]
+        risks = {diff.risk for diff in diffs}
+        overall: Literal["Safe", "Low", "Medium", "High"] = "Safe"
+        if not revoked:
+            if "High" in risks:
+                overall = "High"
+            elif "Medium" in risks:
+                overall = "Medium"
+            elif added:
+                overall = "Low"
+        reports.append(
+            GoogleGrantReport(
+                user_email=row["user_email"],
+                client_id=row["client_id"],
+                app_name=row["app_name"],
+                baseline_scopes=baseline,
+                current_scopes=current,
+                added_scopes=diffs,
+                removed_scopes=removed,
+                drift_detected=bool(added) and not revoked,
+                overall_risk=overall,
+                last_event_at=row["last_event_at"],
+                revoked=revoked,
+            )
+        )
+    return reports
+
+
+def google_scope_request_reports(
+    conn: sqlite3.Connection, user_id: str
+) -> list[GoogleScopeRequest]:
+    rows = conn.execute(
+        """
+        SELECT * FROM google_scope_requests
+        WHERE user_id = ?
+        ORDER BY requested_at DESC
+        LIMIT 100
+        """,
+        (user_id,),
+    ).fetchall()
+    reports: list[GoogleScopeRequest] = []
+    for row in rows:
+        requested = json.loads(row["requested_scopes"])
+        outside_baseline = json.loads(row["outside_baseline"])
+        reports.append(
+            GoogleScopeRequest(
+                user_email=row["user_email"],
+                client_id=row["client_id"],
+                app_name=row["app_name"],
+                requested_scopes=[
+                    ScopeDiff(scope=scope, risk=classify_scope(scope))
+                    for scope in requested
+                ],
+                added_scopes=[
+                    ScopeDiff(scope=scope, risk=classify_scope(scope))
+                    for scope in outside_baseline
+                ],
+                status=row["status"],
+                requested_at=row["requested_at"],
+            )
+        )
+    return reports
+
+
+def sync_google_token_audit(user_id: str) -> dict[str, int]:
+    with db() as conn:
+        connection = conn.execute(
+            "SELECT last_sync_at FROM google_admin_connections WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    if connection is None:
+        raise HTTPException(status_code=409, detail="Connect a Google Workspace admin first")
+
+    now = datetime.now(timezone.utc)
+    earliest = now.replace(microsecond=0) - timedelta(
+        days=GOOGLE_LOG_LOOKBACK_DAYS - 1
+    )
+    if connection["last_sync_at"]:
+        last_sync = datetime.fromisoformat(connection["last_sync_at"])
+        start = max(
+            last_sync.replace(microsecond=0) - timedelta(minutes=5), earliest
+        )
+    else:
+        start = earliest
+    access_token = google_refresh_access_token(user_id)
+    events = google_token_audit_events(
+        access_token, start.isoformat(timespec="seconds").replace("+00:00", "Z")
+    )
+
+    processed = 0
+    skipped = 0
+    with db() as conn:
+        for event in events:
+            parameters = event["parameters"]
+            client_id = parameters.get("client_id")
+            user_email = (
+                parameters.get("user_email")
+                or parameters.get("email")
+                or event.get("user_key")
+                or event.get("actor_email")
+            )
+            app_name = parameters.get("app_name")
+            if not isinstance(client_id, str) or not client_id or not isinstance(
+                user_email, str
+            ) or not user_email:
+                skipped += 1
+                continue
+            app_name = app_name if isinstance(app_name, str) and app_name else client_id
+            existing = conn.execute(
+                """
+                SELECT baseline_scopes, current_scopes, revoked FROM google_grants
+                WHERE user_id = ? AND user_email = ? AND client_id = ?
+                """,
+                (user_id, user_email, client_id),
+            ).fetchone()
+            if event["name"] in ("request", "deny"):
+                scopes = google_event_scopes(parameters)
+                if not scopes:
+                    skipped += 1
+                    continue
+                if event["name"] == "request":
+                    baseline = (
+                        set(json.loads(existing["baseline_scopes"]))
+                        if existing
+                        else set()
+                    )
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO google_scope_requests (
+                            user_id, event_key, user_email, client_id, app_name,
+                            requested_scopes, outside_baseline, requested_at, status
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'requested')
+                        """,
+                        (
+                            user_id,
+                            event.get("event_id")
+                            or f"request:{event['timestamp']}:{client_id}",
+                            user_email,
+                            client_id,
+                            app_name,
+                            json.dumps(scopes),
+                            json.dumps(sorted(set(scopes) - baseline)),
+                            event["timestamp"],
+                        ),
+                    )
+                else:
+                    pending = conn.execute(
+                        """
+                        SELECT event_key, requested_scopes FROM google_scope_requests
+                        WHERE user_id = ? AND user_email = ? AND client_id = ?
+                          AND status = 'requested'
+                        """,
+                        (user_id, user_email, client_id),
+                    ).fetchall()
+                    matched = False
+                    for request_row in pending:
+                        requested = set(json.loads(request_row["requested_scopes"]))
+                        if requested.intersection(scopes):
+                            matched = True
+                            conn.execute(
+                                """
+                                UPDATE google_scope_requests SET status = 'denied'
+                                WHERE user_id = ? AND event_key = ?
+                                """,
+                                (user_id, request_row["event_key"]),
+                            )
+                    if not matched:
+                        baseline = (
+                            set(json.loads(existing["baseline_scopes"]))
+                            if existing
+                            else set()
+                        )
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO google_scope_requests (
+                                user_id, event_key, user_email, client_id, app_name,
+                                requested_scopes, outside_baseline, requested_at, status
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'denied')
+                            """,
+                            (
+                                user_id,
+                                event.get("event_id")
+                                or f"deny:{event['timestamp']}:{client_id}",
+                                user_email,
+                                client_id,
+                                app_name,
+                                json.dumps(scopes),
+                                json.dumps(sorted(set(scopes) - baseline)),
+                                event["timestamp"],
+                            ),
+                        )
+                processed += 1
+                continue
+            if event["name"] == "authorize":
+                scopes = google_event_scopes(parameters)
+                if not scopes:
+                    skipped += 1
+                    continue
+                pending = conn.execute(
+                    """
+                    SELECT event_key, requested_scopes FROM google_scope_requests
+                    WHERE user_id = ? AND user_email = ? AND client_id = ?
+                      AND status = 'requested'
+                    """,
+                    (user_id, user_email, client_id),
+                ).fetchall()
+                granted_scopes = set(scopes)
+                if existing and not existing["revoked"]:
+                    granted_scopes.update(json.loads(existing["current_scopes"]))
+                for request_row in pending:
+                    requested_scopes = set(json.loads(request_row["requested_scopes"]))
+                    if requested_scopes.issubset(granted_scopes):
+                        conn.execute(
+                            """
+                            UPDATE google_scope_requests SET status = 'approved'
+                            WHERE user_id = ? AND event_key = ?
+                            """,
+                            (user_id, request_row["event_key"]),
+                        )
+                baseline = (
+                    json.loads(existing["baseline_scopes"])
+                    if existing and not existing["revoked"]
+                    else scopes
+                )
+                current_scopes = (
+                    sorted(set(json.loads(existing["current_scopes"])) | set(scopes))
+                    if existing and not existing["revoked"]
+                    else scopes
+                )
+                conn.execute(
+                    """
+                    INSERT INTO google_grants (
+                        user_id, user_email, client_id, app_name, baseline_scopes,
+                        current_scopes, last_event_at, revoked
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                    ON CONFLICT(user_id, user_email, client_id) DO UPDATE SET
+                        app_name=excluded.app_name,
+                        current_scopes=excluded.current_scopes,
+                        last_event_at=excluded.last_event_at,
+                        revoked=0
+                    """,
+                    (
+                        user_id,
+                        user_email,
+                        client_id,
+                        app_name,
+                        json.dumps(baseline),
+                        json.dumps(current_scopes),
+                        event["timestamp"],
+                    ),
+                )
+            elif existing:
+                conn.execute(
+                    """
+                    UPDATE google_grants SET current_scopes = '[]',
+                        last_event_at = ?, revoked = 1
+                    WHERE user_id = ? AND user_email = ? AND client_id = ?
+                    """,
+                    (event["timestamp"], user_id, user_email, client_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO google_grants (
+                        user_id, user_email, client_id, app_name, baseline_scopes,
+                        current_scopes, last_event_at, revoked
+                    ) VALUES (?, ?, ?, ?, '[]', '[]', ?, 1)
+                    """,
+                    (user_id, user_email, client_id, app_name, event["timestamp"]),
+                )
+            processed += 1
+        conn.execute(
+            "UPDATE google_admin_connections SET last_sync_at = ? WHERE user_id = ?",
+            (utc_now(), user_id),
+        )
+        log_activity(
+            conn,
+            user_id,
+            f"Synced Google Workspace OAuth audit logs ({processed} events)",
+        )
+        conn.commit()
+    return {"processed": processed, "skipped": skipped}
+
+
+# ---------------------------------------------------------------------------
+# FastAPI
+# ---------------------------------------------------------------------------
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    seed_database()
+    yield
+
+
+app = FastAPI(
+    title="Cross-App Permission Drift Auditor",
+    description="Detect silent OAuth scope expansion across connected third-party apps.",
+    version="0.2.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://127.0.0.1:8000", "http://localhost:8000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/api/google-workspace/status", response_model=GoogleWorkspaceStatus)
+def google_workspace_status(user: CurrentUser) -> GoogleWorkspaceStatus:
+    with db() as conn:
+        row = conn.execute(
+            """
+            SELECT admin_email, connected_at, last_sync_at
+            FROM google_admin_connections
+            WHERE user_id = ?
+            """,
+            (user.id,),
+        ).fetchone()
+    return GoogleWorkspaceStatus(
+        configured=google_oauth_configured(),
+        connected=row is not None,
+        admin_email=row["admin_email"] if row else None,
+        connected_at=row["connected_at"] if row else None,
+        last_sync_at=row["last_sync_at"] if row else None,
+    )
+
+
+@app.get("/api/google-workspace/connect")
+def connect_google_workspace(user: CurrentUser) -> RedirectResponse:
+    if not google_oauth_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="Google OAuth is not configured on the server",
+        )
+    state = secrets.token_urlsafe(32)
+    with db() as conn:
+        conn.execute(
+            "DELETE FROM google_oauth_states WHERE created_at < ?",
+            (
+                (
+                    datetime.now(timezone.utc)
+                    - timedelta(seconds=GOOGLE_OAUTH_STATE_TTL_SECONDS)
+                ).isoformat(timespec="seconds"),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO google_oauth_states (state, user_id, created_at) VALUES (?, ?, ?)",
+            (state, user.id, utc_now()),
+        )
+        conn.commit()
+    query = urlencode(
+        {
+            "client_id": os.environ["GOOGLE_CLIENT_ID"],
+            "redirect_uri": os.environ["GOOGLE_REDIRECT_URI"],
+            "response_type": "code",
+            "scope": f"openid email {GOOGLE_REPORTS_SCOPE}",
+            "access_type": "offline",
+            "prompt": "consent",
+            "state": state,
+        }
+    )
+    return RedirectResponse(f"{GOOGLE_AUTH_URL}?{query}", status_code=303)
+
+
+@app.get("/api/google-workspace/callback")
+def google_workspace_callback(
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+) -> RedirectResponse:
+    if not state:
+        raise HTTPException(status_code=400, detail="Missing OAuth state")
+    with db() as conn:
+        state_row = conn.execute(
+            """
+            SELECT user_id FROM google_oauth_states
+            WHERE state = ? AND created_at >= ?
+            """,
+            (
+                state,
+                (
+                    datetime.now(timezone.utc)
+                    - timedelta(seconds=GOOGLE_OAUTH_STATE_TTL_SECONDS)
+                ).isoformat(timespec="seconds"),
+            ),
+        ).fetchone()
+        conn.execute("DELETE FROM google_oauth_states WHERE state = ?", (state,))
+        conn.commit()
+    if state_row is None:
+        raise HTTPException(status_code=400, detail="OAuth state is invalid or expired")
+    if error:
+        return RedirectResponse("/?google_error=authorization_denied", status_code=303)
+    if not code or not google_oauth_configured():
+        return RedirectResponse("/?google_error=oauth_not_configured", status_code=303)
+    payload = google_http_json(
+        GOOGLE_TOKEN_URL,
+        form={
+            "client_id": os.environ["GOOGLE_CLIENT_ID"],
+            "client_secret": os.environ["GOOGLE_CLIENT_SECRET"],
+            "code": code,
+            "grant_type": "authorization_code",
+            "redirect_uri": os.environ["GOOGLE_REDIRECT_URI"],
+        },
+    )
+    access_token = payload.get("access_token")
+    if not isinstance(access_token, str) or not access_token:
+        raise HTTPException(status_code=502, detail="Google did not return an access token")
+    identity = google_http_json(GOOGLE_USERINFO_URL, access_token=access_token)
+    admin_email = identity.get("email")
+    if not isinstance(admin_email, str) or not admin_email or not identity.get(
+        "verified_email"
+    ):
+        raise HTTPException(
+            status_code=403, detail="Google did not verify the Workspace admin email"
+        )
+    refresh_token = payload.get("refresh_token")
+    if not isinstance(refresh_token, str) or not refresh_token:
+        with db() as conn:
+            existing = conn.execute(
+                "SELECT 1 FROM google_admin_connections WHERE user_id = ?",
+                (state_row["user_id"],),
+            ).fetchone()
+        if existing is None:
+            return RedirectResponse("/?google_error=missing_refresh_token", status_code=303)
+        with db() as conn:
+            refresh_token = conn.execute(
+                "SELECT refresh_token FROM google_admin_connections WHERE user_id = ?",
+                (state_row["user_id"],),
+            ).fetchone()["refresh_token"]
+    with db() as conn:
+        existing_connection = conn.execute(
+            "SELECT admin_email FROM google_admin_connections WHERE user_id = ?",
+            (state_row["user_id"],),
+        ).fetchone()
+        if existing_connection and existing_connection["admin_email"] != admin_email:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "A different Google administrator is already connected. "
+                    "Disconnect and clear the existing Workspace audit data before switching accounts."
+                ),
+            )
+        conn.execute(
+            """
+            INSERT INTO google_admin_connections (
+                user_id, admin_email, refresh_token, connected_at
+            ) VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                admin_email=excluded.admin_email,
+                refresh_token=excluded.refresh_token,
+                connected_at=excluded.connected_at
+            """,
+            (state_row["user_id"], admin_email, refresh_token, utc_now()),
+        )
+        log_activity(conn, state_row["user_id"], "Connected Google Workspace OAuth audit")
+        conn.commit()
+    return RedirectResponse("/?google_connected=1", status_code=303)
+
+
+@app.get(
+    "/api/google-workspace/grants", response_model=list[GoogleGrantReport]
+)
+def google_workspace_grants(user: CurrentUser) -> list[GoogleGrantReport]:
+    with db() as conn:
+        return google_grant_reports(conn, user.id)
+
+
+@app.get(
+    "/api/google-workspace/requests", response_model=list[GoogleScopeRequest]
+)
+def google_workspace_requests(user: CurrentUser) -> list[GoogleScopeRequest]:
+    with db() as conn:
+        return google_scope_request_reports(conn, user.id)
+
+
+@app.post("/api/google-workspace/sync")
+def sync_google_workspace(user: CurrentUser) -> dict[str, object]:
+    counts = sync_google_token_audit(user.id)
+    with db() as conn:
+        grants = google_grant_reports(conn, user.id)
+        requests = google_scope_request_reports(conn, user.id)
+        status = conn.execute(
+            "SELECT last_sync_at FROM google_admin_connections WHERE user_id = ?",
+            (user.id,),
+        ).fetchone()
+    return {
+        **counts,
+        "last_sync_at": status["last_sync_at"],
+        "grants": [grant.model_dump() for grant in grants],
+        "requests": [request.model_dump() for request in requests],
+    }
+
+
+@app.post("/api/google-workspace/baseline")
+def save_google_workspace_baseline(user: CurrentUser) -> dict[str, int]:
+    with db() as conn:
+        rows = conn.execute(
+            """
+            SELECT user_email, client_id, current_scopes FROM google_grants
+            WHERE user_id = ? AND revoked = 0
+            """,
+            (user.id,),
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                """
+                UPDATE google_grants SET baseline_scopes = ?
+                WHERE user_id = ? AND user_email = ? AND client_id = ?
+                """,
+                (
+                    row["current_scopes"],
+                    user.id,
+                    row["user_email"],
+                    row["client_id"],
+                ),
+            )
+        log_activity(conn, user.id, "Saved a Google Workspace OAuth grant baseline")
+        conn.commit()
+    return {"saved": len(rows)}
+
+
+@app.delete("/api/google-workspace/connection")
+def disconnect_google_workspace(user: CurrentUser) -> dict[str, str]:
+    with db() as conn:
+        conn.execute(
+            "DELETE FROM google_admin_connections WHERE user_id = ?", (user.id,)
+        )
+        conn.execute("DELETE FROM google_oauth_states WHERE user_id = ?", (user.id,))
+        conn.execute("DELETE FROM google_grants WHERE user_id = ?", (user.id,))
+        conn.execute(
+            "DELETE FROM google_scope_requests WHERE user_id = ?", (user.id,)
+        )
+        log_activity(conn, user.id, "Disconnected Google Workspace and cleared audit data")
+        conn.commit()
+    return {"status": "disconnected"}
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok", "service": "permission-drift-auditor"}
+
+
+@app.get("/api/demo-accounts")
+def demo_accounts() -> list[dict[str, str]]:
+    """Public hint list for the login page (no passwords)."""
+    return [
+        {
+            "username": u["username"],
+            "display_name": u["display_name"],
+            "role": u["role"],
+            "story": u.get("story", ""),
+        }
+        for u in load_user_file()
+    ]
+
+
+@app.post("/api/login", response_model=LoginResponse)
+def login(body: LoginRequest, response: Response) -> LoginResponse:
+    username = body.username.strip().lower()
+    with db() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE lower(username) = ?",
+            (username,),
+        ).fetchone()
+        if row is None or row["password"] != body.password:
+            raise HTTPException(status_code=401, detail="Unknown user or wrong password")
+        token = secrets.token_urlsafe(32)
+        conn.execute(
+            "INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)",
+            (token, row["id"], utc_now()),
+        )
+        log_activity(conn, row["id"], "Signed in")
+        conn.commit()
+    response.set_cookie(
+        SESSION_COOKIE,
+        token,
+        httponly=True,
+        samesite="lax",
+        path="/",
+        max_age=60 * 60 * 12,
+    )
+    public = user_from_row(row)
+    return LoginResponse(**public.model_dump(), session_token=token)
+
+
+@app.post("/api/logout")
+def logout(request: Request, response: Response) -> dict[str, str]:
+    token = request.cookies.get(SESSION_COOKIE)
+    if token:
+        with db() as conn:
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            conn.commit()
+    response.delete_cookie(SESSION_COOKIE)
+    return {"status": "signed_out"}
+
+
+@app.get("/api/me", response_model=UserPublic)
+def me(user: CurrentUser) -> UserPublic:
+    return user
+
+
+@app.post("/api/me/theme", response_model=UserPublic)
+def set_theme(body: ThemeRequest, user: CurrentUser) -> UserPublic:
+    with db() as conn:
+        conn.execute("UPDATE users SET theme = ? WHERE id = ?", (body.theme, user.id))
+        conn.commit()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user.id,)).fetchone()
+    return user_from_row(row)
+
+
+@app.get("/api/apps", response_model=list[DriftReport])
+def list_apps(user: CurrentUser) -> list[DriftReport]:
+    with db() as conn:
+        return [diff_app(a) for a in fetch_apps(conn, user.id)]
+
+
+@app.get("/api/apps/{app_id}", response_model=DriftReport)
+def get_app(app_id: str, user: CurrentUser) -> DriftReport:
+    with db() as conn:
+        target = fetch_app(conn, user.id, app_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Unknown app: {app_id}")
+    return diff_app(target)
+
+
+@app.get("/api/baseline")
+def get_baseline(user: CurrentUser) -> dict[str, list[str]]:
+    with db() as conn:
+        apps = fetch_apps(conn, user.id)
+    return {a.id: list(a.baseline_scopes) for a in apps if not a.revoked}
+
+
+@app.post("/api/baseline")
+def post_baseline(user: CurrentUser) -> dict[str, object]:
+    with db() as conn:
+        apps = fetch_apps(conn, user.id)
+        snapshot: dict[str, list[str]] = {}
+        for app in apps:
+            if app.revoked:
+                continue
+            app.baseline_scopes = list(app.current_scopes)
+            save_app(conn, user.id, app)
+            snapshot[app.id] = list(app.current_scopes)
+        log_activity(conn, user.id, "Saved a new permission baseline")
+        conn.commit()
+        alerts = alerts_for(conn, user.id, fetch_apps(conn, user.id))
+    return {"saved": True, "baseline": snapshot, "active_alerts": len(alerts)}
+
+
+@app.post("/api/simulate-drift", response_model=DriftReport)
+def post_simulate_drift(user: CurrentUser, body: SimulateRequest | None = None) -> DriftReport:
+    payload = body or SimulateRequest()
+    with db() as conn:
+        apps = fetch_apps(conn, user.id)
+        target_id = payload.app_id or (apps[0].id if apps else None)
+        if not target_id:
+            raise HTTPException(status_code=404, detail="No apps connected")
+        app = fetch_app(conn, user.id, target_id)
+        if app is None:
+            raise HTTPException(status_code=404, detail=f"Unknown app: {target_id}")
+        try:
+            simulate_on(app, payload.extra_scopes)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        save_app(conn, user.id, app)
+        log_activity(conn, user.id, f"Simulated silent drift on {app.name}")
+        conn.commit()
+        return diff_app(app)
+
+
+@app.post("/api/simulate-drift/all")
+def post_simulate_all(user: CurrentUser) -> list[DriftReport]:
+    with db() as conn:
+        apps = fetch_apps(conn, user.id)
+        for app in apps:
+            if app.revoked:
+                continue
+            simulate_on(app, None)
+            save_app(conn, user.id, app)
+        log_activity(conn, user.id, "Simulated silent drift on all connected apps")
+        conn.commit()
+        return [diff_app(a) for a in fetch_apps(conn, user.id)]
+
+
+@app.get("/api/alerts", response_model=list[Alert])
+def list_alerts(user: CurrentUser, include_acknowledged: bool = False) -> list[Alert]:
+    with db() as conn:
+        alerts = alerts_for(conn, user.id, fetch_apps(conn, user.id))
+    if include_acknowledged:
+        return alerts
+    return [a for a in alerts if not a.acknowledged]
+
+
+@app.post("/api/alerts/{app_id}/ack")
+def ack_alert(app_id: str, user: CurrentUser) -> dict[str, str]:
+    with db() as conn:
+        if fetch_app(conn, user.id, app_id) is None:
+            raise HTTPException(status_code=404, detail=f"Unknown app: {app_id}")
+        conn.execute(
+            """
+            INSERT INTO alert_acks (user_id, app_id, acknowledged)
+            VALUES (?, ?, 1)
+            ON CONFLICT(user_id, app_id) DO UPDATE SET acknowledged = 1
+            """,
+            (user.id, app_id),
+        )
+        log_activity(conn, user.id, f"Acknowledged drift alert for {app_id}")
+        conn.commit()
+    return {"status": "acknowledged"}
+
+
+@app.post("/api/apps/{app_id}/revoke")
+def revoke_app(app_id: str, user: CurrentUser) -> DriftReport:
+    with db() as conn:
+        target = fetch_app(conn, user.id, app_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"Unknown app: {app_id}")
+        target.revoked = True
+        target.current_scopes = []
+        save_app(conn, user.id, target)
+        log_activity(conn, user.id, f"Revoked access for {target.name}")
+        conn.commit()
+        return diff_app(target)
+
+
+@app.post("/api/apps/{app_id}/reconnect")
+def reconnect_app(app_id: str, user: CurrentUser) -> DriftReport:
+    """Restore original seed scopes for a revoked app."""
+    catalog = seed_catalog().get(user.id, [])
+    seed = next((a for a in catalog if a.id == app_id), None)
+    with db() as conn:
+        target = fetch_app(conn, user.id, app_id)
+        if target is None or seed is None:
+            raise HTTPException(status_code=404, detail=f"Unknown app: {app_id}")
+        target.revoked = False
+        target.current_scopes = list(seed.baseline_scopes)
+        target.baseline_scopes = list(seed.baseline_scopes)
+        save_app(conn, user.id, target)
+        conn.execute(
+            "DELETE FROM alert_acks WHERE user_id = ? AND app_id = ?",
+            (user.id, app_id),
+        )
+        log_activity(conn, user.id, f"Reconnected {target.name} with original scopes")
+        conn.commit()
+        return diff_app(target)
+
+
+@app.post("/api/apps/{app_id}/watch")
+def toggle_watch(app_id: str, user: CurrentUser) -> DriftReport:
+    with db() as conn:
+        target = fetch_app(conn, user.id, app_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"Unknown app: {app_id}")
+        target.watched = not target.watched
+        save_app(conn, user.id, target)
+        log_activity(
+            conn,
+            user.id,
+            f"{'Watching' if target.watched else 'Unwatched'} {target.name}",
+        )
+        conn.commit()
+        return diff_app(target)
+
+
+@app.get("/api/activity", response_model=list[ActivityItem])
+def activity(user: CurrentUser) -> list[ActivityItem]:
+    with db() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, message, created_at FROM activity
+            WHERE user_id = ? ORDER BY id DESC LIMIT 20
+            """,
+            (user.id,),
+        ).fetchall()
+    return [ActivityItem(id=r["id"], message=r["message"], created_at=r["created_at"]) for r in rows]
+
+
+@app.get("/api/report")
+def export_report(user: CurrentUser) -> dict[str, object]:
+    with db() as conn:
+        apps = fetch_apps(conn, user.id)
+        reports = [diff_app(a).model_dump() for a in apps]
+        alerts = [a.model_dump() for a in alerts_for(conn, user.id, apps)]
+        google_grants = [
+            grant.model_dump() for grant in google_grant_reports(conn, user.id)
+        ]
+        google_requests = [
+            request.model_dump()
+            for request in google_scope_request_reports(conn, user.id)
+        ]
+    live = [r for r in reports if not r["revoked"]]
+    return {
+        "generated_at": utc_now(),
+        "user": user.model_dump(),
+        "summary": {
+            "connected": len(live),
+            "high_risk": sum(1 for r in live if r["overall_risk"] == "High"),
+            "watched": sum(1 for r in reports if r["watched"]),
+            "avg_risk_score": round(
+                sum(r["risk_score"] for r in live) / max(len(live), 1), 1
+            ),
+        },
+        "apps": reports,
+        "alerts": alerts,
+        "google_workspace_grants": google_grants,
+        "google_workspace_requests": google_requests,
+    }
+
+
+@app.post("/api/reset")
+def post_reset(user: CurrentUser) -> dict[str, str]:
+    catalog = seed_catalog().get(user.id, [])
+    with db() as conn:
+        conn.execute("DELETE FROM apps WHERE user_id = ?", (user.id,))
+        conn.execute("DELETE FROM alert_acks WHERE user_id = ?", (user.id,))
+        for app in catalog:
+            upsert_app(conn, user.id, app)
+        log_activity(conn, user.id, "Reset demo apps to original scopes")
+        conn.commit()
+    return {"status": "reset"}
+
+
+app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
+</file>
+
+<file path="backend/requirements.txt">
+fastapi>=0.115.0
+uvicorn[standard]>=0.34.0
+pydantic>=2.10.0
+python-dotenv>=1.0.0
+</file>
+
+<file path="data/demo_users.json">
+{
+  "note": "DEMO CHEAT SHEET — plaintext logins for judges. Also copied into SQLite (data/auditor.db).",
+  "users": [
+    {
+      "id": "alex",
+      "username": "alex",
+      "password": "demo123",
+      "display_name": "Alex Chen",
+      "role": "Security analyst",
+      "theme": "dark",
+      "story": "Owns calendar and notes tools. Drift often shows up as mailbox/Drive grants."
+    },
+    {
+      "id": "priya",
+      "username": "priya",
+      "password": "shipit",
+      "display_name": "Priya Nair",
+      "role": "Engineering lead",
+      "theme": "dark",
+      "story": "Owns GitHub and chat bots. Drift looks like full repo or admin scopes."
+    },
+    {
+      "id": "jordan",
+      "username": "jordan",
+      "password": "quota",
+      "display_name": "Jordan Hale",
+      "role": "Revenue ops",
+      "theme": "light",
+      "story": "Owns CRM and billing connectors. Drift looks like contacts + mail send."
+    }
+  ]
+}
+</file>
+
+<file path="frontend/index.html">
+<!DOCTYPE html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Permission Drift Auditor</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = {
+        darkMode: "class",
+        theme: {
+          extend: {
+            fontFamily: {
+              sans: ["IBM Plex Sans", "ui-sans-serif", "system-ui"],
+              mono: ["IBM Plex Mono", "ui-monospace", "monospace"],
+            },
+          },
+        },
+      };
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      html.dark body {
+        background:
+          radial-gradient(1200px 600px at 10% -10%, rgba(245, 158, 11, 0.08), transparent 50%),
+          radial-gradient(900px 500px at 100% 0%, rgba(16, 185, 129, 0.08), transparent 45%),
+          #07090d;
+      }
+      html:not(.dark) body {
+        background:
+          radial-gradient(1200px 600px at 10% -10%, rgba(245, 158, 11, 0.12), transparent 50%),
+          radial-gradient(900px 500px at 100% 0%, rgba(16, 185, 129, 0.1), transparent 45%),
+          #f4f1ea;
+      }
+    </style>
+  </head>
+  <body class="min-h-screen font-sans antialiased text-slate-900 dark:text-slate-100">
+    <!-- Login -->
+    <section id="login-view" class="hidden min-h-screen">
+      <div class="mx-auto grid min-h-screen max-w-6xl items-center gap-10 px-6 py-12 lg:grid-cols-2">
+        <div>
+          <p class="text-xs font-medium uppercase tracking-[0.2em] text-amber-600 dark:text-amber-400">
+            Hackathon MVP
+          </p>
+          <h1 class="mt-2 text-4xl font-semibold tracking-tight">Cross-App Permission Drift Auditor</h1>
+          <p class="mt-4 max-w-md text-slate-600 dark:text-slate-400">
+            Sign in to your workspace. Each demo user owns a different set of OAuth apps, so drift
+            stories stay isolated.
+          </p>
+          <p class="mt-6 text-sm text-slate-500">
+            Credentials live in <code class="font-mono">data/demo_users.json</code> and SQLite
+            <code class="font-mono">data/auditor.db</code>.
+          </p>
+        </div>
+        <div class="rounded-2xl border border-slate-200 bg-white p-6 shadow-xl dark:border-white/10 dark:bg-white/[0.04]">
+          <h2 class="text-lg font-semibold">Sign in</h2>
+          <form id="login-form" class="mt-4 space-y-3">
+            <label class="block text-sm">
+              <span class="text-slate-500">Username</span>
+              <input
+                id="username"
+                name="username"
+                autocomplete="username"
+                class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-white/15 dark:bg-black/30"
+                required
+              />
+            </label>
+            <label class="block text-sm">
+              <span class="text-slate-500">Password</span>
+              <input
+                id="password"
+                name="password"
+                type="password"
+                autocomplete="current-password"
+                class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 dark:border-white/15 dark:bg-black/30"
+                required
+              />
+            </label>
+            <p id="login-error" class="hidden text-sm text-rose-600 dark:text-rose-300"></p>
+            <button
+              type="submit"
+              class="w-full rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-black hover:bg-amber-400"
+            >
+              Continue
+            </button>
+          </form>
+          <div class="mt-5">
+            <p class="text-xs uppercase tracking-wider text-slate-500">Demo accounts</p>
+            <div id="demo-accounts" class="mt-2 space-y-2"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Dashboard -->
+    <section id="app-view" class="hidden">
+      <header class="border-b border-slate-200 bg-white/80 backdrop-blur dark:border-white/10 dark:bg-black/30">
+        <div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-6 py-4">
+          <div>
+            <p class="text-xs font-medium uppercase tracking-[0.2em] text-amber-600 dark:text-amber-400">
+              Hackathon MVP
+            </p>
+            <h1 class="text-2xl font-semibold tracking-tight">Permission Drift Auditor</h1>
+            <p id="user-line" class="mt-1 text-sm text-slate-500 dark:text-slate-400"></p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              id="btn-theme"
+              class="rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-white/15 dark:hover:bg-white/5"
+              title="Toggle light / dark"
+            >
+              Theme
+            </button>
+            <button
+              id="btn-simulate"
+              class="rounded-lg bg-amber-500 px-4 py-2 text-sm font-semibold text-black hover:bg-amber-400"
+            >
+              Simulate silent drift
+            </button>
+            <button
+              id="btn-baseline"
+              class="rounded-lg border border-emerald-600/40 bg-emerald-500/10 px-4 py-2 text-sm font-medium text-emerald-800 dark:text-emerald-300"
+            >
+              Save new baseline
+            </button>
+            <button
+              id="btn-export"
+              class="rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-white/15"
+            >
+              Export report
+            </button>
+            <button
+              id="btn-reset"
+              class="rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-white/15"
+            >
+              Reset
+            </button>
+            <button
+              id="btn-logout"
+              class="rounded-lg border border-rose-500/40 px-3 py-2 text-sm text-rose-700 dark:text-rose-200"
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main class="mx-auto max-w-6xl px-6 py-8">
+        <p id="toast" class="mb-4 hidden rounded-lg border px-4 py-3 text-sm"></p>
+
+        <section class="mb-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <article class="rounded-xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-wider text-slate-500">Connected apps</p>
+            <p id="stat-apps" class="mt-2 text-3xl font-semibold">—</p>
+          </article>
+          <article class="rounded-xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-wider text-slate-500">High-risk alerts</p>
+            <p id="stat-high" class="mt-2 text-3xl font-semibold text-rose-600 dark:text-rose-400">—</p>
+          </article>
+          <article class="rounded-xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-wider text-slate-500">Safe / no drift</p>
+            <p id="stat-safe" class="mt-2 text-3xl font-semibold text-emerald-600 dark:text-emerald-400">—</p>
+          </article>
+          <article class="rounded-xl border border-slate-200 bg-white p-4 dark:border-white/10 dark:bg-white/5">
+            <p class="text-xs uppercase tracking-wider text-slate-500">Avg risk score</p>
+            <p id="stat-score" class="mt-2 text-3xl font-semibold">—</p>
+          </article>
+        </section>
+
+        <section class="mb-8 rounded-2xl border border-slate-200 bg-white p-5 dark:border-white/10 dark:bg-white/[0.04]">
+          <div class="flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <h2 class="text-lg font-semibold">Google Workspace OAuth audit</h2>
+              <p id="google-status" class="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                Checking integration status…
+              </p>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <button id="btn-google-connect" class="rounded-lg bg-sky-600 px-3 py-2 text-sm font-medium text-white hover:bg-sky-500">
+                Connect Workspace admin
+              </button>
+              <button id="btn-google-sync" class="hidden rounded-lg border border-slate-300 px-3 py-2 text-sm dark:border-white/15">
+                Sync audit logs
+              </button>
+              <button id="btn-google-baseline" class="hidden rounded-lg border border-emerald-600/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-800 dark:text-emerald-300">
+                Save Google baseline
+              </button>
+              <button id="btn-google-disconnect" class="hidden rounded-lg border border-rose-500/40 px-3 py-2 text-sm text-rose-700 dark:text-rose-200">
+                Disconnect &amp; clear
+              </button>
+            </div>
+          </div>
+          <p class="mt-3 text-xs text-slate-500">
+            Workspace admin audit events, including scope requests, are synced on demand. Google controls log availability and delivery; this is not real-time monitoring.
+          </p>
+          <div id="google-grants" class="mt-4 grid gap-3 lg:grid-cols-2"></div>
+          <div class="mt-5">
+            <h3 class="mb-2 text-sm font-semibold">Recent Google scope requests</h3>
+            <div id="google-requests" class="grid gap-3 lg:grid-cols-2"></div>
+          </div>
+        </section>
+
+        <section class="mb-6 flex flex-wrap items-center gap-3">
+          <input
+            id="search"
+            type="search"
+            placeholder="Search apps or scopes…"
+            class="w-full max-w-sm rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-white/15 dark:bg-black/30"
+          />
+          <div id="filters" class="flex flex-wrap gap-2">
+            <button data-filter="all" class="filter-btn rounded-full border px-3 py-1 text-xs font-medium">All</button>
+            <button data-filter="drift" class="filter-btn rounded-full border px-3 py-1 text-xs font-medium">Drift</button>
+            <button data-filter="watched" class="filter-btn rounded-full border px-3 py-1 text-xs font-medium">Watched</button>
+            <button data-filter="revoked" class="filter-btn rounded-full border px-3 py-1 text-xs font-medium">Revoked</button>
+          </div>
+        </section>
+
+        <div class="grid gap-8 lg:grid-cols-[1fr_280px]">
+          <div>
+            <section class="mb-8">
+              <div class="mb-3 flex items-end justify-between">
+                <h2 class="text-lg font-semibold">Active drift alerts</h2>
+                <span id="alert-count" class="text-sm text-slate-500"></span>
+              </div>
+              <div id="alerts" class="space-y-3"></div>
+            </section>
+            <section>
+              <h2 class="mb-3 text-lg font-semibold">Connected third-party apps</h2>
+              <div id="apps" class="grid gap-4 lg:grid-cols-2"></div>
+            </section>
+          </div>
+          <aside>
+            <h2 class="mb-3 text-lg font-semibold">Activity</h2>
+            <ol id="activity" class="space-y-2 text-sm text-slate-600 dark:text-slate-400"></ol>
+          </aside>
+        </div>
+      </main>
+    </section>
+
+    <script>
+      const API = "";
+      let currentUser = null;
+      let allApps = [];
+      let activeFilter = "all";
+
+      const riskBadge = {
+        Safe: "bg-emerald-500/15 text-emerald-800 border-emerald-500/30 dark:text-emerald-300",
+        Low: "bg-sky-500/15 text-sky-800 border-sky-500/30 dark:text-sky-300",
+        Medium: "bg-amber-500/15 text-amber-800 border-amber-500/30 dark:text-amber-300",
+        High: "bg-rose-500/15 text-rose-800 border-rose-500/40 dark:text-rose-300",
+      };
+      const scopeChip = {
+        High: "bg-rose-500/20 text-rose-800 border-rose-500/40 dark:text-rose-200",
+        Medium: "bg-amber-500/20 text-amber-900 border-amber-500/40 dark:text-amber-200",
+        Low: "bg-slate-500/15 text-slate-800 border-slate-400/40 dark:text-slate-200",
+      };
+
+      function escapeHtml(value) {
+        return String(value).replace(/[&<>"']/g, (char) => ({
+          "&": "&amp;",
+          "<": "&lt;",
+          ">": "&gt;",
+          '"': "&quot;",
+          "'": "&#39;",
+        })[char]);
+      }
+
+      function applyTheme(theme) {
+        document.documentElement.classList.toggle("dark", theme === "dark");
+        const btn = document.getElementById("btn-theme");
+        if (btn) btn.textContent = theme === "dark" ? "Light mode" : "Dark mode";
+        localStorage.setItem("pda-theme", theme);
+      }
+
+      function badgeLabel(report) {
+        if (report.revoked) return "Revoked";
+        if (report.overall_risk === "High") return "High-Risk Warning";
+        if (report.overall_risk === "Medium") return "Medium drift";
+        if (report.overall_risk === "Low") return "Low drift";
+        return "Safe";
+      }
+
+      function showToast(message, kind = "ok") {
+        const el = document.getElementById("toast");
+        el.textContent = message;
+        el.className =
+          "mb-4 rounded-lg border px-4 py-3 text-sm " +
+          (kind === "ok"
+            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200"
+            : "border-rose-500/30 bg-rose-500/10 text-rose-800 dark:text-rose-200");
+      }
+
+      async function api(path, options = {}) {
+        const token = sessionStorage.getItem("pda-token");
+        const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const res = await fetch(`${API}${path}`, {
+          credentials: "include",
+          headers,
+          ...options,
+        });
+        if (res.status === 401) {
+          showLogin();
+          const detail = await res.json().catch(() => ({}));
+          throw new Error(detail.detail || "Sign in required");
+        }
+        if (!res.ok) {
+          const detail = await res.json().catch(() => ({}));
+          throw new Error(detail.detail || `Request failed (${res.status})`);
+        }
+        if (res.status === 204) return null;
+        return res.json();
+      }
+
+      function chip(text, extra = "bg-slate-100 text-slate-700 border-slate-200 dark:bg-white/5 dark:text-slate-300 dark:border-white/10") {
+        return `<span class="inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-xs ${extra}">${escapeHtml(text)}</span>`;
+      }
+
+      function showLogin() {
+        document.getElementById("login-view").classList.remove("hidden");
+        document.getElementById("app-view").classList.add("hidden");
+      }
+
+      function showApp() {
+        document.getElementById("login-view").classList.add("hidden");
+        document.getElementById("app-view").classList.remove("hidden");
+      }
+
+      async function loadDemoAccounts() {
+        const accounts = await api("/api/demo-accounts");
+        const hints = {
+          alex: "demo123",
+          priya: "shipit",
+          jordan: "quota",
+        };
+        document.getElementById("demo-accounts").innerHTML = accounts
+          .map(
+            (a) => `
+            <button type="button" data-user="${a.username}" data-pass="${hints[a.username] || ""}"
+              class="w-full rounded-lg border border-slate-200 px-3 py-2 text-left text-sm hover:bg-slate-50 dark:border-white/10 dark:hover:bg-white/5">
+              <span class="font-medium">${a.display_name}</span>
+              <span class="text-slate-500"> · ${a.username}</span>
+              <p class="text-xs text-slate-500">${a.role} — ${a.story}</p>
+            </button>`
+          )
+          .join("");
+        document.querySelectorAll("#demo-accounts [data-user]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            document.getElementById("username").value = btn.dataset.user;
+            document.getElementById("password").value = btn.dataset.pass;
+          });
+        });
+      }
+
+      function renderAlerts(alerts) {
+        const root = document.getElementById("alerts");
+        document.getElementById("alert-count").textContent = `${alerts.length} active`;
+        if (!alerts.length) {
+          root.innerHTML = `
+            <div class="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-4 py-6 text-sm text-emerald-800 dark:text-emerald-200">
+              No permission drift detected. All apps match their saved baseline.
+            </div>`;
+          return;
+        }
+        root.innerHTML = alerts
+          .map(
+            (a) => `
+            <div class="rounded-xl border ${a.severity === "High" ? "border-rose-500/40 bg-rose-500/10" : "border-amber-500/30 bg-amber-500/10"} p-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <p class="font-medium">${a.app_name}</p>
+                <span class="rounded-full border px-2.5 py-0.5 text-xs font-semibold ${riskBadge[a.severity]}">${a.severity}</span>
+              </div>
+              <p class="mt-2 text-sm">${a.message}</p>
+              <div class="mt-3 flex flex-wrap gap-1.5">
+                ${a.added_scopes.map((s) => chip("+" + s.scope, scopeChip[s.risk] || scopeChip.Low)).join("")}
+              </div>
+              <button data-ack="${a.app_id}" class="mt-3 text-xs font-medium underline">Acknowledge</button>
+            </div>`
+          )
+          .join("");
+        root.querySelectorAll("[data-ack]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            await api(`/api/alerts/${btn.dataset.ack}/ack`, { method: "POST" });
+            showToast("Alert acknowledged.");
+            await load();
+          });
+        });
+      }
+
+      function filteredApps() {
+        const q = document.getElementById("search").value.trim().toLowerCase();
+        return allApps.filter((app) => {
+          if (activeFilter === "drift" && !app.drift_detected) return false;
+          if (activeFilter === "watched" && !app.watched) return false;
+          if (activeFilter === "revoked" && !app.revoked) return false;
+          if (!q) return true;
+          const blob = [app.app_name, app.vendor, ...(app.current_scopes || []), ...(app.added_scopes || []).map((s) => s.scope)]
+            .join(" ")
+            .toLowerCase();
+          return blob.includes(q);
+        });
+      }
+
+      function paintFilters() {
+        document.querySelectorAll(".filter-btn").forEach((btn) => {
+          const on = btn.dataset.filter === activeFilter;
+          btn.className =
+            "filter-btn rounded-full border px-3 py-1 text-xs font-medium " +
+            (on
+              ? "border-amber-500 bg-amber-500 text-black"
+              : "border-slate-300 dark:border-white/15");
+        });
+      }
+
+      function renderApps(apps) {
+        const root = document.getElementById("apps");
+        if (!apps.length) {
+          root.innerHTML = `<p class="text-sm text-slate-500">No apps match this filter.</p>`;
+          return;
+        }
+        root.innerHTML = apps
+          .map((app) => {
+            const tone = app.revoked ? riskBadge.Safe : riskBadge[app.overall_risk] || riskBadge.Safe;
+            const added = app.added_scopes || [];
+            return `
+              <article class="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-white/10 dark:bg-white/[0.04]">
+                <div class="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 class="text-lg font-semibold">${app.app_name} ${app.watched ? "★" : ""}</h3>
+                    <p class="text-sm text-slate-500">${app.vendor}</p>
+                    <p class="mt-1 text-xs text-slate-500">${app.description || ""}</p>
+                  </div>
+                  <div class="text-right">
+                    <span class="shrink-0 rounded-full border px-3 py-1 text-xs font-semibold ${tone}">${badgeLabel(app)}</span>
+                    <p class="mt-2 font-mono text-xs text-slate-500">score ${app.risk_score}</p>
+                  </div>
+                </div>
+                <div class="mt-4 grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <p class="mb-1.5 text-xs uppercase tracking-wider text-slate-500">Baseline scopes</p>
+                    <div class="flex flex-wrap gap-1.5">
+                      ${app.baseline_scopes.length ? app.baseline_scopes.map((s) => chip(s)).join("") : `<span class="text-xs text-slate-500">None</span>`}
+                    </div>
+                  </div>
+                  <div>
+                    <p class="mb-1.5 text-xs uppercase tracking-wider text-slate-500">Current scopes</p>
+                    <div class="flex flex-wrap gap-1.5">
+                      ${
+                        app.current_scopes.length
+                          ? app.current_scopes
+                              .map((s) => {
+                                const addedHit = added.find((x) => x.scope === s);
+                                return chip(s, addedHit ? scopeChip[addedHit.risk] : undefined);
+                              })
+                              .join("")
+                          : `<span class="text-xs text-slate-500">${app.revoked ? "Access revoked" : "None"}</span>`
+                      }
+                    </div>
+                  </div>
+                </div>
+                <div class="mt-4">
+                  <p class="mb-1.5 text-xs uppercase tracking-wider text-slate-500">Scopes added since baseline</p>
+                  <div class="flex flex-wrap gap-1.5">
+                    ${
+                      added.length
+                        ? added.map((s) => chip("+" + s.scope + " · " + s.risk, scopeChip[s.risk])).join("")
+                        : `<span class="text-sm text-slate-500">No new scopes</span>`
+                    }
+                  </div>
+                </div>
+                <div class="mt-5 flex flex-wrap justify-end gap-2">
+                  <button data-watch="${app.app_id}" class="rounded-lg border border-slate-300 px-3 py-1.5 text-sm dark:border-white/15">
+                    ${app.watched ? "Unwatch" : "Watch"}
+                  </button>
+                  ${
+                    app.revoked
+                      ? `<button data-reconnect="${app.app_id}" class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-sm">Reconnect</button>`
+                      : `<button data-revoke="${app.app_id}" class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-sm text-rose-800 dark:text-rose-200">Revoke Access</button>`
+                  }
+                </div>
+              </article>`;
+          })
+          .join("");
+
+        root.querySelectorAll("[data-revoke]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            await api(`/api/apps/${btn.dataset.revoke}/revoke`, { method: "POST" });
+            showToast("Access revoked. Grants cleared for this app.");
+            await load();
+          });
+        });
+        root.querySelectorAll("[data-reconnect]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            await api(`/api/apps/${btn.dataset.reconnect}/reconnect`, { method: "POST" });
+            showToast("App reconnected with original scopes.");
+            await load();
+          });
+        });
+        root.querySelectorAll("[data-watch]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            await api(`/api/apps/${btn.dataset.watch}/watch`, { method: "POST" });
+            await load();
+          });
+        });
+      }
+
+      function renderActivity(items) {
+        const root = document.getElementById("activity");
+        if (!items.length) {
+          root.innerHTML = `<li>No activity yet.</li>`;
+          return;
+        }
+        root.innerHTML = items
+          .map(
+            (i) =>
+              `<li class="rounded-lg border border-slate-200 bg-white px-3 py-2 dark:border-white/10 dark:bg-white/5">
+                <p>${i.message}</p>
+                <p class="font-mono text-[10px] text-slate-400">${i.created_at}</p>
+              </li>`
+          )
+          .join("");
+      }
+
+      function renderGoogleWorkspace(status, grants, requests) {
+        const statusEl = document.getElementById("google-status");
+        const connect = document.getElementById("btn-google-connect");
+        const sync = document.getElementById("btn-google-sync");
+        const baseline = document.getElementById("btn-google-baseline");
+        const disconnect = document.getElementById("btn-google-disconnect");
+        const root = document.getElementById("google-grants");
+        const requestRoot = document.getElementById("google-requests");
+
+        connect.disabled = !status.configured;
+        connect.classList.toggle("opacity-50", !status.configured);
+        connect.textContent = status.connected ? "Reconnect Workspace admin" : "Connect Workspace admin";
+        sync.classList.toggle("hidden", !status.connected || !status.configured);
+        baseline.classList.toggle("hidden", !status.connected || !grants.length);
+        disconnect.classList.toggle("hidden", !status.connected);
+
+        if (!status.configured) {
+          statusEl.textContent = "Google OAuth is not configured on the server. Set the required Google client environment variables; see README.";
+        } else if (status.connected) {
+          const lastSync = status.last_sync_at
+            ? ` Last synced ${status.last_sync_at}.`
+            : " No audit logs have been synced yet.";
+          statusEl.textContent = `Workspace admin ${status.admin_email} connected.${lastSync}`;
+        } else {
+          statusEl.textContent = "Connect a Google Workspace administrator to audit OAuth grant events across the domain.";
+        }
+
+        if (!grants.length) {
+          root.innerHTML = `<p class="text-sm text-slate-500">${status.connected ? "No Google Workspace grant events loaded. Sync audit logs to check the available history." : "Connect the Workspace admin integration to load domain OAuth grants."}</p>`;
+          requestRoot.innerHTML = requests.length
+            ? renderGoogleRequests(requests)
+            : `<p class="text-sm text-slate-500">No Google scope requests recorded.</p>`;
+          return;
+        }
+        root.innerHTML = grants.map((grant) => {
+          const badgeClass = riskBadge[grant.overall_risk] || riskBadge.Safe;
+          const added = grant.added_scopes.length
+            ? grant.added_scopes.map((scope) => chip(`+${scope.scope} · ${scope.risk}`, scopeChip[scope.risk])).join("")
+            : `<span class="text-sm text-slate-500">No permissions added since baseline</span>`;
+          return `
+            <article class="rounded-xl border border-slate-200 p-4 dark:border-white/10">
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h3 class="font-semibold">${escapeHtml(grant.app_name)}</h3>
+                  <p class="text-xs text-slate-500">${escapeHtml(grant.user_email)}</p>
+                </div>
+                <span class="rounded-full border px-2.5 py-0.5 text-xs font-semibold ${badgeClass}">
+                  ${grant.revoked ? "Revoked" : `${escapeHtml(grant.overall_risk)}${grant.drift_detected ? " drift" : ""}`}
+                </span>
+              </div>
+              <p class="mt-2 break-all font-mono text-[10px] text-slate-500">${escapeHtml(grant.client_id)}</p>
+              <p class="mt-3 text-xs uppercase tracking-wider text-slate-500">Baseline</p>
+              <div class="mt-1 flex flex-wrap gap-1.5">${grant.baseline_scopes.length ? grant.baseline_scopes.map((scope) => chip(scope)).join("") : `<span class="text-xs text-slate-500">No baseline recorded</span>`}</div>
+              <p class="mt-3 text-xs uppercase tracking-wider text-slate-500">Current grants</p>
+              <div class="mt-1 flex flex-wrap gap-1.5">${grant.current_scopes.length ? grant.current_scopes.map((scope) => chip(scope)).join("") : `<span class="text-xs text-slate-500">${grant.revoked ? "No active grants" : "None reported"}</span>`}</div>
+              <p class="mt-3 text-xs uppercase tracking-wider text-slate-500">Added since baseline</p>
+              <div class="mt-1 flex flex-wrap gap-1.5">${added}</div>
+              <p class="mt-3 text-[10px] text-slate-400">Last grant event: ${escapeHtml(grant.last_event_at)}</p>
+            </article>`;
+        }).join("");
+        requestRoot.innerHTML = requests.length
+          ? renderGoogleRequests(requests)
+          : `<p class="text-sm text-slate-500">No Google scope requests recorded.</p>`;
+      }
+
+      function renderGoogleRequests(requests) {
+        return requests.map((request) => {
+          const statusClass = request.status === "denied"
+            ? "text-rose-700 dark:text-rose-300"
+            : request.status === "approved"
+              ? "text-emerald-700 dark:text-emerald-300"
+              : "text-amber-700 dark:text-amber-300";
+          const added = request.added_scopes.length
+            ? request.added_scopes.map((scope) => chip(`+${scope.scope} · ${scope.risk}`, scopeChip[scope.risk])).join("")
+            : `<span class="text-sm text-slate-500">No scopes outside the saved baseline</span>`;
+          return `
+            <article class="rounded-xl border border-slate-200 p-4 dark:border-white/10">
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h4 class="font-medium">${escapeHtml(request.app_name)}</h4>
+                  <p class="text-xs text-slate-500">${escapeHtml(request.user_email)}</p>
+                </div>
+                <span class="text-xs font-semibold capitalize ${statusClass}">${escapeHtml(request.status)}</span>
+              </div>
+              <p class="mt-2 text-xs uppercase tracking-wider text-slate-500">Requested scopes</p>
+              <div class="mt-1 flex flex-wrap gap-1.5">${request.requested_scopes.map((scope) => chip(scope.scope, scopeChip[scope.risk])).join("")}</div>
+              <p class="mt-3 text-xs uppercase tracking-wider text-slate-500">Outside baseline</p>
+              <div class="mt-1 flex flex-wrap gap-1.5">${added}</div>
+              <p class="mt-3 text-[10px] text-slate-400">${escapeHtml(request.requested_at)}</p>
+            </article>`;
+        }).join("");
+      }
+
+      async function load() {
+        const [apps, alerts, activity, googleStatus, googleGrants, googleRequests] = await Promise.all([
+          api("/api/apps"),
+          api("/api/alerts"),
+          api("/api/activity"),
+          api("/api/google-workspace/status"),
+          api("/api/google-workspace/grants"),
+          api("/api/google-workspace/requests"),
+        ]);
+        allApps = apps;
+        const live = apps.filter((a) => !a.revoked);
+        document.getElementById("stat-apps").textContent = String(live.length);
+        document.getElementById("stat-high").textContent = String(
+          alerts.filter((a) => a.severity === "High").length
+        );
+        document.getElementById("stat-safe").textContent = String(
+          live.filter((a) => a.overall_risk === "Safe").length
+        );
+        const avg = live.length
+          ? Math.round(live.reduce((s, a) => s + a.risk_score, 0) / live.length)
+          : 0;
+        document.getElementById("stat-score").textContent = String(avg);
+        renderAlerts(alerts);
+        paintFilters();
+        renderApps(filteredApps());
+        renderActivity(activity);
+        renderGoogleWorkspace(googleStatus, googleGrants, googleRequests);
+      }
+
+      async function enterDashboard(user) {
+        currentUser = user;
+        applyTheme(user.theme || localStorage.getItem("pda-theme") || "dark");
+        document.getElementById("user-line").textContent = `${user.display_name} · ${user.role} · @${user.username}`;
+        showApp();
+        await load();
+      }
+
+      document.getElementById("login-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const err = document.getElementById("login-error");
+        err.classList.add("hidden");
+        try {
+          const user = await api("/api/login", {
+            method: "POST",
+            body: JSON.stringify({
+              username: document.getElementById("username").value,
+              password: document.getElementById("password").value,
+            }),
+          });
+          if (user.session_token) sessionStorage.setItem("pda-token", user.session_token);
+          await enterDashboard(user);
+        } catch (ex) {
+          err.textContent = ex.message;
+          err.classList.remove("hidden");
+        }
+      });
+
+      document.getElementById("btn-theme").addEventListener("click", async () => {
+        const next = document.documentElement.classList.contains("dark") ? "light" : "dark";
+        applyTheme(next);
+        if (currentUser) {
+          currentUser = await api("/api/me/theme", {
+            method: "POST",
+            body: JSON.stringify({ theme: next }),
+          });
+        }
+      });
+
+      document.getElementById("btn-simulate").addEventListener("click", async () => {
+        await api("/api/simulate-drift/all", { method: "POST" });
+        showToast("Silent drift simulated on this user's apps.");
+        await load();
+      });
+      document.getElementById("btn-baseline").addEventListener("click", async () => {
+        await api("/api/baseline", { method: "POST" });
+        showToast("Current grants saved as the new baseline.");
+        await load();
+      });
+      document.getElementById("btn-reset").addEventListener("click", async () => {
+        await api("/api/reset", { method: "POST" });
+        showToast("This user's apps were reset.");
+        await load();
+      });
+      document.getElementById("btn-logout").addEventListener("click", async () => {
+        await api("/api/logout", { method: "POST" });
+        sessionStorage.removeItem("pda-token");
+        currentUser = null;
+        showLogin();
+      });
+      document.getElementById("btn-export").addEventListener("click", async () => {
+        const report = await api("/api/report");
+        const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `drift-report-${report.user.username}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast("JSON report downloaded.");
+      });
+      document.getElementById("btn-google-connect").addEventListener("click", () => {
+        window.location.assign("/api/google-workspace/connect");
+      });
+      document.getElementById("btn-google-sync").addEventListener("click", async () => {
+        try {
+          const result = await api("/api/google-workspace/sync", { method: "POST" });
+          showToast(`Google audit sync complete: ${result.processed} events processed, ${result.skipped} skipped.`);
+          await load();
+        } catch (error) {
+          showToast(error.message || "Google audit sync failed.", "error");
+        }
+      });
+      document.getElementById("btn-google-baseline").addEventListener("click", async () => {
+        if (!window.confirm("Save the current Google Workspace grants as the new baseline?")) return;
+        try {
+          const result = await api("/api/google-workspace/baseline", { method: "POST" });
+          showToast(`Google permission baseline saved for ${result.saved} active grants.`);
+          await load();
+        } catch (error) {
+          showToast(error.message || "Could not save Google baseline.", "error");
+        }
+      });
+      document.getElementById("btn-google-disconnect").addEventListener("click", async () => {
+        if (!window.confirm("Disconnect Google Workspace and permanently clear its stored audit history?")) return;
+        try {
+          await api("/api/google-workspace/connection", { method: "DELETE" });
+          showToast("Google Workspace disconnected and audit data cleared.");
+          await load();
+        } catch (error) {
+          showToast(error.message || "Could not disconnect Google Workspace.", "error");
+        }
+      });
+      document.getElementById("search").addEventListener("input", () => renderApps(filteredApps()));
+      document.getElementById("filters").addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-filter]");
+        if (!btn) return;
+        activeFilter = btn.dataset.filter;
+        paintFilters();
+        renderApps(filteredApps());
+      });
+
+      const savedTheme = localStorage.getItem("pda-theme");
+      if (savedTheme) applyTheme(savedTheme);
+
+      (async () => {
+        try {
+          await loadDemoAccounts();
+        } catch (_) {
+          /* login page still works */
+        }
+        try {
+          const me = await api("/api/me");
+          await enterDashboard(me);
+        } catch (_) {
+          showLogin();
+        }
+        const params = new URLSearchParams(window.location.search);
+        if (params.has("google_connected")) showToast("Google Workspace admin connected.");
+        if (params.has("google_error")) showToast(`Google connection failed: ${params.get("google_error")}.`, "error");
+        if (params.has("google_connected") || params.has("google_error")) {
+          window.history.replaceState({}, "", window.location.pathname);
+        }
+      })();
+    </script>
+  </body>
+</html>
+</file>
+
+<file path=".gitignore">
+backend/.venv/
+.env
+backend/.env
+__pycache__/
+*.pyc
+.DS_Store
+data/auditor.db
+data/auditor.db-*
+</file>
+
+<file path="README.md">
+# Cross-App Permission Drift Auditor
+
+Hackathon MVP that compares third-party OAuth app grants with a saved **baseline** and flags **permission drift** when grants expand. It includes a local simulation and an optional Google Workspace admin audit integration.
+
+Each demo **user owns a different set of simulated apps**. Sign in, simulate scope expansion, revoke, and export a report. A Workspace administrator can separately connect Google token-audit logs to inspect OAuth app authorizations across their domain.
+
+## Demo logins (easy cheat sheet)
+
+Plaintext accounts are in **`data/demo_users.json`**. The same users are copied into SQLite at **`data/auditor.db`** on startup.
+
+| Username | Password | Role | Apps |
+|----------|----------|------|------|
+| `alex` | `demo123` | Security analyst | CalSync Pro, FocusNotes, MailSort Lite |
+| `priya` | `shipit` | Engineering lead | PR Lens, TeamPulse Bridge, DeployBot |
+| `jordan` | `quota` | Revenue ops | CRM Connect, ZoomNotes, InvoiceGrab |
+
+Jordan defaults to **light** theme; Alex and Priya default to **dark**. Anyone can toggle Light / Dark after login (saved on the user in SQLite).
+
+## What it does
+
+1. Login page with one-click demo accounts.
+2. Per-user connected apps with conservative initial scopes.
+3. Saves that grant set as a baseline (SQLite).
+4. Simulates a quiet vendor update that adds dangerous scopes **for that user only**.
+5. Diffs current vs baseline, grades **Low / Medium / High**, risk score, and alerts.
+6. Mock **Revoke** / **Reconnect**, watchlist, acknowledge alerts, search/filter, activity log, JSON export.
+7. Optional Google Workspace integration: an authorized Workspace admin can sync OAuth scope-request, authorization, denial, and revocation audit events, compare scopes to a baseline, and include the results in the JSON export.
+
+## Project layout
+
+```
+permission-drift-auditor/
+  data/
+    demo_users.json      # user id + password cheat sheet for the demo
+    auditor.db           # created on first run (users, apps, sessions, activity)
+  backend/
+    main.py              # FastAPI, auth, diff engine, SQLite
+    requirements.txt
+    .env.example         # Google OAuth environment-variable template
+  frontend/
+    index.html           # login + Tailwind dashboard
+  README.md
+```
+
+## Run locally
+
+You need **Python 3.10+**.
+
+```bash
+cd backend
+python -m venv .venv
+
+# Windows (PowerShell)
+.\.venv\Scripts\Activate.ps1
+
+# macOS / Linux
+# source .venv/bin/activate
+
+pip install -r requirements.txt
+uvicorn main:app --reload --port 8000
+```
+
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000) and sign in.
+
+After configuring the optional Google OAuth environment variables, start Uvicorn with `--env-file .env`.
+
+### Optional Google Workspace setup
+
+The Google integration uses the Google Workspace **Admin SDK Reports API** OAuth token-audit log. It does not use the ordinary Google sign-in flow and cannot inspect consumer Gmail accounts or domains for which the authorizing account lacks Workspace audit privileges. It syncs audit events on demand (not continuously or in real time); Google controls which events are available, and the initial sync is limited to the API's recent audit-history window.
+
+1. In Google Cloud Console, create/select a project and enable the **Admin SDK API**.
+2. Configure the OAuth consent screen and create an OAuth client of type **Web application**. Add this exact authorized redirect URI: `http://127.0.0.1:8000/api/google-workspace/callback`.
+3. Copy `backend/.env.example` to `backend/.env`, then set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` from that OAuth client. Keep the redirect URI as shown, or change it to match the one registered in Google Cloud exactly.
+4. Restart Uvicorn with `uvicorn main:app --reload --port 8000 --env-file .env`. Sign in to the local demo, choose **Connect Workspace admin**, and authorize with a Workspace administrator account that can read audit reports.
+5. Choose **Sync audit logs** to import available scope-request, authorization, denial, and revocation events. The first authorization event observed for each user/app becomes its initial scope baseline. Use **Save Google baseline** to set a new baseline from current active grants.
+
+The integration requests OpenID identity (`openid email`) and `https://www.googleapis.com/auth/admin.reports.audit.readonly`. If the consent screen is in testing mode, add the admin account as a test user. The Google OAuth connection and audit records are stored in the local SQLite database; the refresh token is stored there in plaintext for this MVP. A different Workspace admin cannot be connected to the same local demo user until the current connection and its audit data are cleared. Do not expose this demo or its database to untrusted users or use it for production administration without adding secure secret storage, access controls, and deployment hardening.
+
+Google references: [OAuth token-audit events](https://developers.google.com/workspace/admin/reports/v1/appendix/activity/token) and [Reports API Activities.list](https://developers.google.com/workspace/admin/reports/reference/rest/v1/activities/list).
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/api/login` | Create session cookie |
+| POST | `/api/logout` | Clear session |
+| GET | `/api/me` | Current user |
+| POST | `/api/me/theme` | Persist `light` or `dark` |
+| GET | `/api/apps` | This user's apps + drift |
+| GET | `/api/alerts` | Active alerts |
+| GET | `/api/activity` | Recent actions |
+| GET | `/api/report` | JSON export payload |
+| POST | `/api/simulate-drift/all` | Expand scopes on this user's apps |
+| POST | `/api/apps/{id}/revoke` | Mock revoke |
+| POST | `/api/apps/{id}/reconnect` | Restore original scopes |
+| POST | `/api/apps/{id}/watch` | Toggle watchlist |
+| POST | `/api/alerts/{id}/ack` | Dismiss an alert |
+| POST | `/api/reset` | Reset **this user** only |
+| GET | `/api/google-workspace/status` | Google OAuth configuration and connection status |
+| GET | `/api/google-workspace/connect` | Start Workspace admin OAuth authorization |
+| GET | `/api/google-workspace/callback` | OAuth callback |
+| GET | `/api/google-workspace/grants` | List imported Workspace OAuth grants and drift |
+| GET | `/api/google-workspace/requests` | List recent Workspace scope requests and outcomes |
+| POST | `/api/google-workspace/sync` | Sync Workspace OAuth token-audit events |
+| POST | `/api/google-workspace/baseline` | Save current active Workspace grants as baseline |
+| DELETE | `/api/google-workspace/connection` | Disconnect and clear stored Workspace audit data |
+| GET | `/docs` | Swagger UI |
+
+## Demo script
+
+1. Open the login page. Click **Alex Chen** → Continue. Apps should be **Safe**.
+2. **Simulate silent drift**. CalSync / MailSort pick up mailbox or Drive scopes.
+3. Acknowledge an alert, watch an app, **Revoke Access**, then **Reconnect**.
+4. Toggle **Light mode**. Export the JSON report.
+5. Sign out and log in as **priya** — different apps (GitHub/chat), none of Alex's drift.
+
+## Risk model (MVP)
+
+| Severity | Example scopes |
+|----------|----------------|
+| Low | `calendar.readonly`, `openid`, `email`, `profile` |
+| Medium | `drive.file`, `chat:write`, `mail.read` |
+| High | `gmail.readonly`, `gmail.send`, `drive`, `repo`, `admin` |
+
+Unknown scopes are treated as **Medium**.
+
+## Notes
+
+- Passwords are **plaintext on purpose** in `demo_users.json` so the team can find them during judging. Do not ship this pattern to production.
+- Deleting `data/auditor.db` and restarting uvicorn re-seeds from the JSON file.
+- The local demo accounts still use plaintext passwords. Google Workspace audit data is sensitive; this is a product/security demo, not a production IdP integration.
+</file>
+
+</files>
