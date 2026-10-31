@@ -427,6 +427,7 @@
                 <p class="font-medium">${a.app_name}</p>
                 <span class="rounded-full border px-2.5 py-0.5 text-xs font-semibold ${riskBadge[a.severity]}">${a.severity}</span>
               </div>
+              ${a.accepted ? `<p class="mt-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">Drift accepted for this app.</p>` : ""}
               <p class="mt-2 text-sm">${a.message}</p>
               <div class="mt-3 flex flex-wrap gap-1.5">
                 ${a.added_scopes.map((s) => chip("+" + s.scope, scopeChip[s.risk] || scopeChip.Low)).join("")}
@@ -530,6 +531,13 @@
                     ${app.watched ? "Unwatch" : "Watch"}
                   </button>
                   ${
+                    app.drift_detected && !app.revoked
+                      ? `<button data-accept-drift="${app.app_id}" data-accepted="${app.drift_accepted}" class="rounded-lg border border-emerald-500/40 ${app.drift_accepted ? "bg-emerald-500/15 text-emerald-800 dark:text-emerald-200" : "bg-emerald-500/5"} px-3 py-1.5 text-sm">
+                          ${app.drift_accepted ? "Undo accepted drift" : "Accept drift"}
+                        </button>`
+                      : ""
+                  }
+                  ${
                     app.revoked
                       ? `<button data-reconnect="${app.app_id}" class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-sm">Reconnect</button>`
                       : `<button data-revoke="${app.app_id}" class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-sm text-rose-800 dark:text-rose-200">Revoke Access</button>`
@@ -556,6 +564,16 @@
         root.querySelectorAll("[data-watch]").forEach((btn) => {
           btn.addEventListener("click", async () => {
             await api(`/api/apps/${btn.dataset.watch}/watch`, { method: "POST" });
+            await load();
+          });
+        });
+        root.querySelectorAll("[data-accept-drift]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const accepted = btn.dataset.accepted === "true";
+            await api(`/api/apps/${btn.dataset.acceptDrift}/accept-drift`, {
+              method: accepted ? "DELETE" : "POST",
+            });
+            showToast(accepted ? "Drift acceptance removed." : "Drift accepted for this app.");
             await load();
           });
         });
@@ -621,7 +639,7 @@
         if (!status) {
           statusEl.textContent = "Could not load Google Workspace integration status.";
         } else if (!status.configured) {
-          statusEl.textContent = "Google OAuth is not configured on the server. Set the required Google client environment variables; see README.";
+          statusEl.textContent = "Google OAuth is not configured on the server. Set the client ID, client secret, redirect URI, and refresh-token encryption key; see README.";
         } else if (status.connected) {
           const lastSync = status.last_sync_at
             ? ` Last synced ${status.last_sync_at}.`

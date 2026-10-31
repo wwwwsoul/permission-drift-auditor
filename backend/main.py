@@ -21,6 +21,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request as UrlRequest, urlopen
 
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -47,6 +48,8 @@ GOOGLE_REPORTS_SCOPE = "https://www.googleapis.com/auth/admin.reports.audit.read
 GOOGLE_OAUTH_STATE_TTL_SECONDS = 600
 GOOGLE_LOG_LOOKBACK_DAYS = 180
 GOOGLE_SYNC_OVERLAP_HOURS = 24
+SESSION_TTL_SECONDS = 60 * 60 * 12
+ENCRYPTED_TOKEN_PREFIX = "fernet:"
 
 # ---------------------------------------------------------------------------
 # Risk catalog
@@ -179,6 +182,7 @@ class DriftReport(BaseModel):
     added_scopes: list[ScopeDiff]
     removed_scopes: list[str]
     drift_detected: bool
+    drift_accepted: bool = False
     overall_risk: Literal["Safe", "Low", "Medium", "High"]
     alert_message: str | None = None
     risk_score: int
@@ -193,6 +197,7 @@ class Alert(BaseModel):
     message: str
     triggered_at: str
     acknowledged: bool = False
+    accepted: bool = False
 
 
 class UserPublic(BaseModel):
@@ -316,6 +321,9 @@ def init_schema(conn: sqlite3.Connection) -> None:
             user_id TEXT NOT NULL,
             app_id TEXT NOT NULL,
             acknowledged INTEGER NOT NULL DEFAULT 0,
+            accepted INTEGER NOT NULL DEFAULT 0,
+            fingerprint TEXT NOT NULL DEFAULT '',
+            triggered_at TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (user_id, app_id)
         );
         CREATE TABLE IF NOT EXISTS activity (
@@ -370,6 +378,21 @@ def init_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE google_admin_connections "
             "ADD COLUMN admin_email TEXT NOT NULL DEFAULT ''"
+        )
+    alert_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(alert_acks)")
+    }
+    if "fingerprint" not in alert_columns:
+        conn.execute(
+            "ALTER TABLE alert_acks ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''"
+        )
+    if "accepted" not in alert_columns:
+        conn.execute(
+            "ALTER TABLE alert_acks ADD COLUMN accepted INTEGER NOT NULL DEFAULT 0"
+        )
+    if "triggered_at" not in alert_columns:
+        conn.execute(
+            "ALTER TABLE alert_acks ADD COLUMN triggered_at TEXT NOT NULL DEFAULT ''"
         )
     request_columns = {
         row["name"] for row in conn.execute("PRAGMA table_info(google_scope_requests)")
@@ -712,10 +735,11 @@ def diff_app(app: ConnectedApp) -> DriftReport:
 
 
 def alerts_for(conn: sqlite3.Connection, user_id: str, apps: list[ConnectedApp]) -> list[Alert]:
-    acks = {
-        row["app_id"]: bool(row["acknowledged"])
+    states = {
+        row["app_id"]: row
         for row in conn.execute(
-            "SELECT app_id, acknowledged FROM alert_acks WHERE user_id = ?",
+            "SELECT app_id, acknowledged, accepted, fingerprint, triggered_at "
+            "FROM alert_acks WHERE user_id = ?",
             (user_id,),
         ).fetchall()
     }
@@ -723,7 +747,37 @@ def alerts_for(conn: sqlite3.Connection, user_id: str, apps: list[ConnectedApp])
     for app in apps:
         report = diff_app(app)
         if not report.drift_detected or not report.added_scopes:
+            conn.execute(
+                "DELETE FROM alert_acks WHERE user_id = ? AND app_id = ?",
+                (user_id, app.id),
+            )
             continue
+        fingerprint = json.dumps(
+            sorted(diff.scope for diff in report.added_scopes),
+            separators=(",", ":"),
+        )
+        state = states.get(app.id)
+        if state is None or state["fingerprint"] != fingerprint:
+            triggered_at = utc_now()
+            conn.execute(
+                """
+                INSERT INTO alert_acks (
+                    user_id, app_id, acknowledged, accepted, fingerprint, triggered_at
+                ) VALUES (?, ?, 0, 0, ?, ?)
+                ON CONFLICT(user_id, app_id) DO UPDATE SET
+                    acknowledged = 0,
+                    accepted = 0,
+                    fingerprint = excluded.fingerprint,
+                    triggered_at = excluded.triggered_at
+                """,
+                (user_id, app.id, fingerprint, triggered_at),
+            )
+            acknowledged = False
+            accepted = False
+        else:
+            triggered_at = state["triggered_at"]
+            acknowledged = bool(state["acknowledged"])
+            accepted = bool(state["accepted"])
         severity = report.overall_risk if report.overall_risk != "Safe" else "Low"
         out.append(
             Alert(
@@ -733,11 +787,25 @@ def alerts_for(conn: sqlite3.Connection, user_id: str, apps: list[ConnectedApp])
                 severity=severity,  # type: ignore[arg-type]
                 added_scopes=report.added_scopes,
                 message=report.alert_message or f"Drift detected on {app.name}",
-                triggered_at=utc_now(),
-                acknowledged=acks.get(app.id, False),
+                triggered_at=triggered_at,
+                acknowledged=acknowledged,
+                accepted=accepted,
             )
         )
     return sorted(out, key=lambda a: DRIFT_RISK_RANK[a.severity], reverse=True)
+
+
+def reports_for(
+    conn: sqlite3.Connection, user_id: str, apps: list[ConnectedApp]
+) -> list[DriftReport]:
+    alerts = {alert.app_id: alert for alert in alerts_for(conn, user_id, apps)}
+    reports = []
+    for app in apps:
+        report = diff_app(app)
+        alert = alerts.get(app.id)
+        report.drift_accepted = bool(alert and alert.accepted)
+        reports.append(report)
+    return reports
 
 
 def simulate_on(app: ConnectedApp, extra_scopes: list[str] | None) -> ConnectedApp:
@@ -754,28 +822,102 @@ def simulate_on(app: ConnectedApp, extra_scopes: list[str] | None) -> ConnectedA
 
 
 def get_session_user(request: Request) -> UserPublic:
-    token = request.cookies.get(SESSION_COOKIE)
-    if not token:
-        auth = request.headers.get("Authorization", "")
-        if auth.lower().startswith("bearer "):
-            token = auth.split(" ", 1)[1].strip()
+    token = request_session_token(request)
     if not token:
         raise HTTPException(status_code=401, detail="Sign in required")
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(seconds=SESSION_TTL_SECONDS)
+    ).isoformat(timespec="seconds")
     with db() as conn:
+        conn.execute("DELETE FROM sessions WHERE created_at < ?", (cutoff,))
         row = conn.execute(
             """
             SELECT u.* FROM sessions s
             JOIN users u ON u.id = s.user_id
-            WHERE s.token = ?
+            WHERE s.token = ? AND s.created_at >= ?
             """,
-            (token,),
+            (token, cutoff),
         ).fetchone()
     if row is None:
         raise HTTPException(status_code=401, detail="Session expired. Sign in again.")
     return user_from_row(row)
 
 
+def request_session_token(request: Request) -> str | None:
+    token = request.cookies.get(SESSION_COOKIE)
+    if token:
+        return token
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth.split(" ", 1)[1].strip() or None
+    return None
+
+
+def session_cookie_secure() -> bool:
+    return os.environ.get("SESSION_COOKIE_SECURE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
 CurrentUser = Annotated[UserPublic, Depends(get_session_user)]
+
+
+def google_token_cipher() -> Fernet:
+    key = os.environ.get("GOOGLE_TOKEN_ENCRYPTION_KEY", "")
+    if not key:
+        raise HTTPException(
+            status_code=503,
+            detail="Google refresh-token encryption is not configured on the server",
+        )
+    try:
+        return Fernet(key.encode("ascii"))
+    except (ValueError, UnicodeEncodeError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Google refresh-token encryption key is invalid",
+        ) from exc
+
+
+def encrypt_google_refresh_token(token: str) -> str:
+    encrypted = google_token_cipher().encrypt(token.encode("utf-8")).decode("ascii")
+    return f"{ENCRYPTED_TOKEN_PREFIX}{encrypted}"
+
+
+def google_refresh_token_for_user(user_id: str) -> str:
+    with db() as conn:
+        row = conn.execute(
+            "SELECT refresh_token FROM google_admin_connections WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=409, detail="Connect a Google Workspace admin first"
+            )
+        stored_token = row["refresh_token"]
+        cipher = google_token_cipher()
+        if stored_token.startswith(ENCRYPTED_TOKEN_PREFIX):
+            try:
+                return cipher.decrypt(
+                    stored_token[len(ENCRYPTED_TOKEN_PREFIX) :].encode("ascii")
+                ).decode("utf-8")
+            except (InvalidToken, UnicodeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Stored Google refresh token cannot be decrypted; reconnect Google",
+                ) from exc
+        token = stored_token
+        encrypted = (
+            f"{ENCRYPTED_TOKEN_PREFIX}"
+            f"{cipher.encrypt(token.encode('utf-8')).decode('ascii')}"
+        )
+        conn.execute(
+            "UPDATE google_admin_connections SET refresh_token = ? WHERE user_id = ?",
+            (encrypted, user_id),
+        )
+        conn.commit()
+        return token
 
 
 def google_oauth_configured() -> bool:
@@ -787,6 +929,7 @@ def google_oauth_configured() -> bool:
     credentials = [
         os.environ.get("GOOGLE_CLIENT_ID", ""),
         os.environ.get("GOOGLE_CLIENT_SECRET", ""),
+        os.environ.get("GOOGLE_TOKEN_ENCRYPTION_KEY", ""),
     ]
     if any(
         not value.strip()
@@ -794,6 +937,10 @@ def google_oauth_configured() -> bool:
         or any(ord(character) < 32 for character in value)
         for value in credentials
     ):
+        return False
+    try:
+        google_token_cipher()
+    except HTTPException:
         return False
     try:
         parsed = urlsplit(redirect_uri)
@@ -877,19 +1024,13 @@ def google_refresh_access_token(user_id: str) -> str:
         raise HTTPException(
             status_code=503, detail="Google OAuth is not configured on the server"
         )
-    with db() as conn:
-        row = conn.execute(
-            "SELECT refresh_token FROM google_admin_connections WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
-    if row is None:
-        raise HTTPException(status_code=409, detail="Connect a Google Workspace admin first")
+    refresh_token = google_refresh_token_for_user(user_id)
     payload = google_http_json(
         GOOGLE_TOKEN_URL,
         form={
             "client_id": os.environ["GOOGLE_CLIENT_ID"],
             "client_secret": os.environ["GOOGLE_CLIENT_SECRET"],
-            "refresh_token": row["refresh_token"],
+            "refresh_token": refresh_token,
             "grant_type": "refresh_token",
         },
     )
@@ -1140,6 +1281,7 @@ def sync_google_token_audit(user_id: str) -> dict[str, int]:
                         SELECT event_key, requested_scopes FROM google_scope_requests
                         WHERE user_id = ? AND user_email = ? AND client_id = ?
                           AND status IN ('requested', 'partially_approved')
+                        ORDER BY requested_at DESC
                         """,
                         (user_id, user_email, client_id),
                     ).fetchall()
@@ -1155,6 +1297,7 @@ def sync_google_token_audit(user_id: str) -> dict[str, int]:
                                 """,
                                 (user_id, request_row["event_key"]),
                             )
+                            break
                     if not matched:
                         baseline = (
                             set(json.loads(existing["baseline_scopes"]))
@@ -1450,18 +1593,14 @@ def google_workspace_callback(
         return RedirectResponse("/?google_error=identity_not_verified", status_code=303)
     refresh_token = payload.get("refresh_token")
     if not isinstance(refresh_token, str) or not refresh_token:
-        with db() as conn:
-            existing = conn.execute(
-                "SELECT 1 FROM google_admin_connections WHERE user_id = ?",
-                (state_row["user_id"],),
-            ).fetchone()
-        if existing is None:
-            return RedirectResponse("/?google_error=missing_refresh_token", status_code=303)
-        with db() as conn:
-            refresh_token = conn.execute(
-                "SELECT refresh_token FROM google_admin_connections WHERE user_id = ?",
-                (state_row["user_id"],),
-            ).fetchone()["refresh_token"]
+        try:
+            refresh_token = google_refresh_token_for_user(state_row["user_id"])
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                return RedirectResponse(
+                    "/?google_error=missing_refresh_token", status_code=303
+                )
+            raise
     with db() as conn:
         existing_connection = conn.execute(
             "SELECT admin_email FROM google_admin_connections WHERE user_id = ?",
@@ -1481,7 +1620,12 @@ def google_workspace_callback(
                 refresh_token=excluded.refresh_token,
                 connected_at=excluded.connected_at
             """,
-            (state_row["user_id"], admin_email, refresh_token, utc_now()),
+            (
+                state_row["user_id"],
+                admin_email,
+                encrypt_google_refresh_token(refresh_token),
+                utc_now(),
+            ),
         )
         log_activity(conn, state_row["user_id"], "Connected Google Workspace OAuth audit")
         conn.commit()
@@ -1630,7 +1774,8 @@ def create_user(body: UserCreateRequest, response: Response) -> LoginResponse:
         httponly=True,
         samesite="lax",
         path="/",
-        max_age=60 * 60 * 12,
+        max_age=SESSION_TTL_SECONDS,
+        secure=session_cookie_secure(),
     )
     return LoginResponse(**user_from_row(row).model_dump(), session_token=token)
 
@@ -1658,7 +1803,8 @@ def login(body: LoginRequest, response: Response) -> LoginResponse:
         httponly=True,
         samesite="lax",
         path="/",
-        max_age=60 * 60 * 12,
+        max_age=SESSION_TTL_SECONDS,
+        secure=session_cookie_secure(),
     )
     public = user_from_row(row)
     return LoginResponse(**public.model_dump(), session_token=token)
@@ -1666,12 +1812,18 @@ def login(body: LoginRequest, response: Response) -> LoginResponse:
 
 @app.post("/api/logout")
 def logout(request: Request, response: Response) -> dict[str, str]:
-    token = request.cookies.get(SESSION_COOKIE)
+    token = request_session_token(request)
     if token:
         with db() as conn:
             conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
             conn.commit()
-    response.delete_cookie(SESSION_COOKIE)
+    response.delete_cookie(
+        SESSION_COOKIE,
+        path="/",
+        secure=session_cookie_secure(),
+        httponly=True,
+        samesite="lax",
+    )
     return {"status": "signed_out"}
 
 
@@ -1692,16 +1844,16 @@ def set_theme(body: ThemeRequest, user: CurrentUser) -> UserPublic:
 @app.get("/api/apps", response_model=list[DriftReport])
 def list_apps(user: CurrentUser) -> list[DriftReport]:
     with db() as conn:
-        return [diff_app(a) for a in fetch_apps(conn, user.id)]
+        return reports_for(conn, user.id, fetch_apps(conn, user.id))
 
 
 @app.get("/api/apps/{app_id}", response_model=DriftReport)
 def get_app(app_id: str, user: CurrentUser) -> DriftReport:
     with db() as conn:
         target = fetch_app(conn, user.id, app_id)
-    if target is None:
-        raise HTTPException(status_code=404, detail=f"Unknown app: {app_id}")
-    return diff_app(target)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"Unknown app: {app_id}")
+        return reports_for(conn, user.id, [target])[0]
 
 
 @app.get("/api/baseline")
@@ -1748,7 +1900,7 @@ def post_simulate_drift(user: CurrentUser, body: SimulateRequest | None = None) 
         save_app(conn, user.id, app)
         log_activity(conn, user.id, f"Simulated silent drift on {app.name}")
         conn.commit()
-        return diff_app(app)
+        return reports_for(conn, user.id, [app])[0]
 
 
 @app.post("/api/simulate-drift/all")
@@ -1763,7 +1915,7 @@ def post_simulate_all(user: CurrentUser) -> list[DriftReport]:
             save_app(conn, user.id, app)
         log_activity(conn, user.id, "Simulated silent drift on all connected apps")
         conn.commit()
-        return [diff_app(a) for a in fetch_apps(conn, user.id)]
+        return reports_for(conn, user.id, fetch_apps(conn, user.id))
 
 
 @app.get("/api/alerts", response_model=list[Alert])
@@ -1778,19 +1930,56 @@ def list_alerts(user: CurrentUser, include_acknowledged: bool = False) -> list[A
 @app.post("/api/alerts/{app_id}/ack")
 def ack_alert(app_id: str, user: CurrentUser) -> dict[str, str]:
     with db() as conn:
-        if fetch_app(conn, user.id, app_id) is None:
+        target = fetch_app(conn, user.id, app_id)
+        if target is None:
             raise HTTPException(status_code=404, detail=f"Unknown app: {app_id}")
+        report = diff_app(target)
+        if not report.drift_detected:
+            raise HTTPException(status_code=409, detail="No active drift alert for this app")
+        alerts_for(conn, user.id, [target])
         conn.execute(
-            """
-            INSERT INTO alert_acks (user_id, app_id, acknowledged)
-            VALUES (?, ?, 1)
-            ON CONFLICT(user_id, app_id) DO UPDATE SET acknowledged = 1
-            """,
+            "UPDATE alert_acks SET acknowledged = 1 WHERE user_id = ? AND app_id = ?",
             (user.id, app_id),
         )
         log_activity(conn, user.id, f"Acknowledged drift alert for {app_id}")
         conn.commit()
     return {"status": "acknowledged"}
+
+
+@app.post("/api/apps/{app_id}/accept-drift")
+def accept_app_drift(app_id: str, user: CurrentUser) -> dict[str, str]:
+    with db() as conn:
+        target = fetch_app(conn, user.id, app_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"Unknown app: {app_id}")
+        if not diff_app(target).drift_detected:
+            raise HTTPException(status_code=409, detail="No active drift to accept")
+        alerts_for(conn, user.id, [target])
+        conn.execute(
+            "UPDATE alert_acks SET accepted = 1 WHERE user_id = ? AND app_id = ?",
+            (user.id, app_id),
+        )
+        log_activity(conn, user.id, f"Accepted permission drift for {target.name}")
+        conn.commit()
+    return {"status": "accepted"}
+
+
+@app.delete("/api/apps/{app_id}/accept-drift")
+def unaccept_app_drift(app_id: str, user: CurrentUser) -> dict[str, str]:
+    with db() as conn:
+        target = fetch_app(conn, user.id, app_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"Unknown app: {app_id}")
+        if not diff_app(target).drift_detected:
+            raise HTTPException(status_code=409, detail="No active drift to update")
+        alerts_for(conn, user.id, [target])
+        conn.execute(
+            "UPDATE alert_acks SET accepted = 0 WHERE user_id = ? AND app_id = ?",
+            (user.id, app_id),
+        )
+        log_activity(conn, user.id, f"Removed drift acceptance for {target.name}")
+        conn.commit()
+    return {"status": "not_accepted"}
 
 
 @app.post("/api/apps/{app_id}/revoke")
@@ -1804,7 +1993,7 @@ def revoke_app(app_id: str, user: CurrentUser) -> DriftReport:
         save_app(conn, user.id, target)
         log_activity(conn, user.id, f"Revoked access for {target.name}")
         conn.commit()
-        return diff_app(target)
+        return reports_for(conn, user.id, [target])[0]
 
 
 @app.post("/api/apps/{app_id}/reconnect")
@@ -1826,7 +2015,7 @@ def reconnect_app(app_id: str, user: CurrentUser) -> DriftReport:
         )
         log_activity(conn, user.id, f"Reconnected {target.name} with original scopes")
         conn.commit()
-        return diff_app(target)
+        return reports_for(conn, user.id, [target])[0]
 
 
 @app.post("/api/apps/{app_id}/watch")
@@ -1843,7 +2032,7 @@ def toggle_watch(app_id: str, user: CurrentUser) -> DriftReport:
             f"{'Watching' if target.watched else 'Unwatched'} {target.name}",
         )
         conn.commit()
-        return diff_app(target)
+        return reports_for(conn, user.id, [target])[0]
 
 
 @app.get("/api/activity", response_model=list[ActivityItem])
@@ -1863,7 +2052,7 @@ def activity(user: CurrentUser) -> list[ActivityItem]:
 def export_report(user: CurrentUser) -> dict[str, object]:
     with db() as conn:
         apps = fetch_apps(conn, user.id)
-        reports = [diff_app(a).model_dump() for a in apps]
+        reports = [report.model_dump() for report in reports_for(conn, user.id, apps)]
         alerts = [a.model_dump() for a in alerts_for(conn, user.id, apps)]
         google_grants = [
             grant.model_dump() for grant in google_grant_reports(conn, user.id)
